@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<screensaver name="phosphor-saver" _label="Phosphor Saver" gl="yes">
+  <command arg="-root"/>
+  <boolean id="ordered" _label="Fixed shot order" arg-set="-ordered"/>
+  <boolean id="fill" _label="Fill the screen (crop)" arg-set="-fill"/>
+  <_description>
+Abstract macro views of glowing screens, cut together like a film title sequence. Each run plays in a new order with new detail.
+  </_description>
+</screensaver>

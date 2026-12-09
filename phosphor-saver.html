@@ -1,0 +1,950 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phosphor Saver</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* ------------------------------------------------------------------------
+   Phosphor Saver — generative screen saver.
+   Pipeline:  scene shader (one per shot) -> blur pyramid -> film composite
+   Scene space: P.x 0..1920, P.y 0..800 (top-down), i.e. a 2.40:1 frame.
+   ------------------------------------------------------------------------ */
+
+const HEAD = `
+precision highp float;
+uniform vec2  uRes;
+uniform float uT, uSeed, uVar, uFrame, uZoom, uGlitch, uZ0, uHue, uEnt;
+uniform vec2  uDrift, uPan, uFlip;
+vec2 Q;   /* untransformed frame position, for things that must stay centred */
+
+float h11(float n){ return fract(sin((n+uEnt*.731)*127.1)*43758.5453); }
+float h21(vec2 p){ p=fract((p+uEnt*vec2(.37,.59))*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+vec3 hueRot(vec3 c,float a){ const vec3 k=vec3(.57735); float ca=cos(a),sa=sin(a); return c*ca+cross(k,c)*sa+k*dot(k,c)*(1.-ca); }
+vec2  h22(vec2 p){ return vec2(h21(p), h21(p+17.17)); }
+float vn(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y);
+}
+float fbm(vec2 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*vn(p); p=p*2.03+17.1; a*=.5; } return s; }
+float bx(float x,float a,float b,float s){ return smoothstep(a-s,a+s,x)*smoothstep(b+s,b-s,x); }
+
+vec3 warm(float h){
+  vec3 c=mix(vec3(0.),vec3(.26,.0,.0),smoothstep(0.,.14,h));
+  c=mix(c,vec3(.86,.18,.0),smoothstep(.1,.36,h));
+  c=mix(c,vec3(1.,.5,.04),smoothstep(.32,.6,h));
+  c=mix(c,vec3(1.,.8,.5),smoothstep(.58,.86,h));
+  c=mix(c,vec3(1.,.94,.82),smoothstep(.84,1.05,h));
+  return c;
+}
+
+// seven-segment numerals (values are random, never copied from anywhere)
+float sdSeg(vec2 p,vec2 a,vec2 b){ vec2 pa=p-a,ba=b-a; return length(pa-ba*clamp(dot(pa,ba)/dot(ba,ba),0.,1.)); }
+float bit(float m,float i){ return mod(floor(m/exp2(i)),2.); }
+float digit(vec2 p,float n){
+  float m=63.;
+  if(n>.5)m=6.;   if(n>1.5)m=91.;  if(n>2.5)m=79.;
+  if(n>3.5)m=102.;if(n>4.5)m=109.; if(n>5.5)m=125.;
+  if(n>6.5)m=7.;  if(n>7.5)m=127.; if(n>8.5)m=111.;
+  vec2 tl=vec2(-.4,.9),tr=vec2(.4,.9),ml=vec2(-.4,0.),mr=vec2(.4,0.),bl=vec2(-.4,-.9),br=vec2(.4,-.9);
+  float d=9.;
+  d=min(d,mix(9.,sdSeg(p,tl,tr),bit(m,0.))); d=min(d,mix(9.,sdSeg(p,tr,mr),bit(m,1.)));
+  d=min(d,mix(9.,sdSeg(p,mr,br),bit(m,2.))); d=min(d,mix(9.,sdSeg(p,bl,br),bit(m,3.)));
+  d=min(d,mix(9.,sdSeg(p,ml,bl),bit(m,4.))); d=min(d,mix(9.,sdSeg(p,tl,ml),bit(m,5.)));
+  d=min(d,mix(9.,sdSeg(p,ml,mr),bit(m,6.)));
+  return smoothstep(.2,.07,d);
+}
+// n digits of height h (px) with top-left corner o
+float num(vec2 P,vec2 o,float h,float n,float sd){
+  vec2 q=(P-o)/h; float idx=floor(q.x/.78);
+  if(q.x<0.||idx>=n||q.y<-.2||q.y>1.2) return 0.;
+  if(h11(idx*3.1+sd)>.86) return 0.;
+  vec2 l=vec2((fract(q.x/.78)-.5)*1.56,(.5-q.y)*2.);
+  return digit(l,floor(h11(idx+sd*7.)*10.));
+}
+// same, rotated 90 degrees (reads bottom-to-top)
+float numV(vec2 P,vec2 o,float h,float n,float sd){ return num(vec2(o.y-P.y,P.x-o.x),vec2(0.),h,n,sd); }
+`;
+
+const MAIN = `
+void main(){
+  vec2 P=vec2(gl_FragCoord.x/uRes.x*1920.,(1.-gl_FragCoord.y/uRes.y)*800.);
+  Q=P;
+  P=(P-vec2(960.,400.))*uFlip*(1.-uZ0-uZoom*uT)+vec2(960.,400.)+uPan+uDrift*uT;
+  if(uGlitch>0.) P.x+=(h11(floor(P.y/(18.+70.*h11(uFrame)))+uFrame*3.)-.5)*uGlitch;
+  gl_FragColor=vec4(max(hueRot(max(scene(P),0.),uHue),0.),1.);
+}`;
+
+/* Title lettering for the last shot. Each letter is a few thick bars on a unit-high
+   box (x right, y down); the shader shears them into an italic and cuts thin
+   horizontal slits through them. Change LOGO_TEXT to change the words
+   (letters available: C D E G I L N S T and space). */
+const LOGO_TEXT = 'ECLECTIC DESIGNS';
+const LOGO = (() => {
+  const W = 1.0, S = .28, B = .24, GAP = .07, SPACE = .42;
+  const G = {
+    E: { w: W, r: [[0,0,S,1],[0,0,W,B],[0,.38,.78,.62],[0,.76,W,1]] },
+    C: { w: W, r: [[0,0,S,1],[0,0,W,B],[0,.76,W,1]] },
+    L: { w: W, r: [[0,0,S,1],[0,.76,W,1]] },
+    T: { w: W, r: [[0,0,W,B],[W/2-.13,0,W/2+.13,1]] },
+    I: { w: S, r: [[0,0,S,1]] },
+    D: { w: W, r: [[0,0,S,1],[0,0,W-.14,B],[0,.76,W-.14,1],[W-S,.12,W,.88]] },
+    S: { w: W, r: [[0,0,W,B],[0,.38,W,.62],[0,.76,W,1],[0,0,S,.62],[W-S,.38,W,1]] },
+    G: { w: W, r: [[0,0,S,1],[0,0,W,B],[0,.76,W,1],[W-S,.44,W,1],[.46,.44,W,.6]] },
+    N: { w: W, r: [[0,0,S,1],[W-S,0,W,1]], diag: [.14,0,W-.14,1] }
+  };
+  const f = v => v.toFixed(4);
+  let x = 0, body = '';
+  for (const ch of LOGO_TEXT) {
+    if (ch === ' ') { x += SPACE; continue; }
+    const g = G[ch]; if (!g) continue;
+    for (const r of g.r) body += `  d=min(d,rb(p,vec4(${f(r[0]+x)},${f(r[1])},${f(r[2]+x)},${f(r[3])})));\n`;
+    if (g.diag) body += `  d=min(d,max(sg(p,vec2(${f(g.diag[0]+x)},${f(g.diag[1])}),vec2(${f(g.diag[2]+x)},${f(g.diag[3])}))-.15,rb(p,vec4(${f(x)},0.,${f(x+g.w)},1.))));\n`;
+    x += g.w + GAP;
+  }
+  const total = x - GAP;
+  return `
+float rb(vec2 p,vec4 r){ vec2 q=abs(p-(r.xy+r.zw)*.5)-(r.zw-r.xy)*.5+.025; return length(max(q,0.))+min(max(q.x,q.y),0.)-.025; }
+float sg(vec2 p,vec2 a,vec2 b){ vec2 pa=p-a,ba=b-a; return length(pa-ba*clamp(dot(pa,ba)/dot(ba,ba),0.,1.)); }
+const float LOGO_W=${f(total)};
+float logoD(vec2 p){
+  float d=9.;
+  if(abs(p.y-.5)>3.) return d;
+${body}  return d;
+}`;
+})();
+
+const SCENES = {
+
+/* soft orange masses either side of a black gap */
+flame: `
+vec3 scene(vec2 P){
+  float n=fbm(P/260.+uSeed+uT*.08), n2=fbm(P/70.+3.+uT*.05);
+  float bite=smoothstep(300.,480.,length((P-vec2(220.,720.))*vec2(1.,1.3))+70.*n);
+  float ex=P.x+30.*sin(P.y/170.+uT*.4)+60.*smoothstep(500.,800.,P.y)+28.*uT;
+  float edge=smoothstep(800.,650.,ex);
+  float hl=edge*bite*smoothstep(-80.,230.,P.y+60.*n)*(.3+.7*smoothstep(-200.,640.,P.x));
+  vec3 c=warm(hl*(.95-.13*uT));
+  float fr=bx(ex,690.,800.,40.)*bite*smoothstep(0.,200.,P.y);
+  c=mix(c,vec3(.08,.5,.36),fr*min(.25+.33*uT,.9));
+  float xr=P.x-1142.-6.*sin(P.y/120.);
+  float er=smoothstep(0.,7.,xr)*smoothstep(850.,640.,P.y+50.*n)*smoothstep(-60.,40.,P.y);
+  float heat=mix(.4,.9,exp(-max(xr,0.)/150.))*(1.08-.17*uT);
+  heat*=1.-(.3+.2*uT)*smoothstep(1330.-60.*uT,1480.,P.x)*smoothstep(340.,200.,P.y+110.*n2);
+  heat*=.8+.3*n;
+  vec3 cr=warm(heat)*er;
+  cr=mix(cr,vec3(.7,.88,1.),exp(-max(xr,0.)/16.)*er*.9);
+  cr=mix(cr,vec3(.1,.4,.8),smoothstep(70.,10.,length(P-vec2(1240.,775.)))*er);
+  c+=cr;
+  float sp=smoothstep(.9,.97,vn(P/3.5+uSeed))*smoothstep(.45,.7,vn(P/60.));
+  c+=c*sp*(.3+.45*uT);
+  return c;
+}`,
+
+/* blue scan-line columns that break up into droplets */
+scancol: `
+vec3 scol(vec2 P,float cx,float w,float by,float sd){
+  float per=15.; float li=floor(P.y/per), fy=fract(P.y/per);
+  float depth=clamp((P.y-by)/(800.-by),0.,1.);
+  float x=P.x-cx-45.*depth*sin(P.y/95.+sd*3.)-(h11(li*1.3+sd)-.5)*14.;
+  float hw=w*.5*(1.-.2*depth)+(h11(li+sd)-.5)*26.;
+  float line=pow(max(0.,1.-abs(fy-.5)*2.4),1.3);
+  float inside=smoothstep(0.,14.,hw-abs(x)-abs(fy-.5)*26.);
+  float th=mix(.1,.78,depth)*step(by,P.y);
+  float keep=smoothstep(th,th+.12,vn(vec2(x/(9.+9.*depth),li*1.7+sd+floor(uT*8.)*.07)));
+  float core=smoothstep(hw,hw*.25,abs(x))*(1.-depth);
+  vec3 lc=mix(vec3(.15,.62,.95),vec3(.85,.96,1.),core*.8+.1);
+  float pk=core*smoothstep(.35,.7,vn(P/vec2(46.,10.)+sd));
+  vec3 c=lc*line*keep*inside;
+  c+=vec3(1.,.38,.42)*pk*inside*(1.-line*.5)*.5*step(2.5,sd)*smoothstep(by,by-250.,P.y)*(1.2-.4*uT);
+  c+=vec3(.9,.1,.1)*smoothstep(.75,.9,vn(P/6.+sd))*inside*(.3+.7*depth)*.5*keep;
+  return c*(1.-smoothstep(.7,1.,depth));
+}
+vec3 scene(vec2 P){
+  vec3 c=vec3(0.,.02,.085)*(.6+.4*sin(P.y*.9))*(.5+1.1*vn(P/vec2(300.,40.)+uSeed));
+  c+=scol(P,160.,190.,330.-130.*uT,1.)+scol(P,690.,220.,440.-50.*uT,2.)+scol(P,1130.,340.,450.-40.*uT,3.)+scol(P,1730.,240.,350.-45.*uT,4.);
+  c+=vec3(1.,.55,.2)*numV(P,vec2(68.,215.),30.,3.,2.)*.9;
+  c+=vec3(1.,.5,.2)*numV(P,vec2(1858.,140.),9.,9.,5.)*.8;
+  return c;
+}`,
+
+/* blocks of thick horizontal scan lines over a dot matrix */
+scanblock: `
+vec3 sblock(vec2 P,vec4 r,float per,vec3 lc,vec3 gc,float sd){
+  float li=floor(P.y/per), fy=fract(P.y/per);
+  float wv=5.*(vn(vec2(P.x/26.,li*3.1+sd+floor(uFrame/2.)*.37))-.5)+2.*(vn(vec2(P.x/6.,li+sd))-.5);
+  float line=smoothstep(.34,.2,abs(fy-.5+wv/per*.6));
+  float x1=r.z+(h11(li+sd)-.5)*22.;
+  float m=smoothstep(r.x-3.,r.x+3.,P.x)*smoothstep(x1+4.,x1-4.-abs(fy-.5)*16.,P.x)*step(r.y,P.y)*step(P.y,r.w);
+  float mot=(.55+.45*vn(P/vec2(70.,30.)+sd)+.25*vn(P/6.+sd))*(.82+.36*h11(floor(uFrame/2.)+sd));
+  return mix(gc,lc,line)*m*mot;
+}
+vec3 dotmx(vec2 P,vec4 r,vec3 dc,float sd){
+  vec2 g=P/vec2(11.,10.); vec2 f=fract(g)-.5; vec2 id=floor(g);
+  float d=smoothstep(.42,.15,length(f))*smoothstep(.35,.6,vn(id/vec2(9.,5.)+sd));
+  return dc*d*bx(P.x,r.x,r.z,4.)*bx(P.y,r.y,r.w,6.);
+}
+vec3 scene(vec2 P){
+  vec3 c=sblock(P,vec4(0.,0.,285.,620.),22.,vec3(1.,.62,.05),vec3(.85,.14,0.),1.);
+  c*=1.+.5*smoothstep(160.,0.,abs(P.x-200.))*smoothstep(200.,500.,P.y);
+  c+=sblock(P,vec4(285.,55.,790.,605.),22.,vec3(.8,.93,1.),mix(vec3(.02,.03,.12),vec3(.55,.05,.1),smoothstep(.55,.75,vn(P/vec2(60.,25.)))),2.);
+  c+=sblock(P,vec4(1175.,0.,1535.,400.),22.,vec3(.7,.9,1.),vec3(.04,.2,.5),3.)
+     *(1.-.45*smoothstep(.45,.65,fbm(P/90.+4.))*smoothstep(1300.,1500.,P.x));
+  c+=sblock(P,vec4(1540.,0.,1605.,370.),11.,vec3(.1,.3,.7),vec3(0.,.02,.1),4.);
+  c+=sblock(P,vec4(1815.,0.,1940.,800.),22.,vec3(.35,.7,.95),vec3(.75,.08,.08),5.)*(.3+.7*smoothstep(760.,300.,P.y));
+  c+=dotmx(P,vec4(285.,620.,800.,770.),vec3(.2,.75,.8),6.)*smoothstep(800.,640.,P.y);
+  c+=dotmx(P,vec4(1175.,410.,1545.,770.),vec3(.2,.8,.72),7.)*smoothstep(780.,430.,P.y)
+     *smoothstep(-80.,40.,(P.x-1175.)-(P.y-520.)*.9+200.);
+  c+=vec3(.5,.03,0.)*bx(P.x,0.,285.,6.)*smoothstep(615.,640.,P.y)*(.4+.8*vn(P/vec2(30.,6.)));
+  // row of loops along the top
+  vec2 q=vec2(fract((P.x-360.)/52.)-.5,(P.y-26.)/52.);
+  c+=vec3(.9,.25,.15)*smoothstep(.07,.02,abs(length(q)-.3))*bx(P.x,360.,800.,4.)*.8;
+  return c;
+}`,
+
+/* columns of out-of-focus dot clusters that pull into blobs */
+dots: `
+vec3 scene(vec2 P){
+  float f=smoothstep(.5,2.2,uT);
+  float colw=137.; float cx=(P.x-40.)/colw; float ci=floor(cx); float fx=fract(cx);
+  float wob=6.*sin(P.y/60.+ci*2.)/colw;
+  float gap=smoothstep(0.,.08,fx+wob)*smoothstep(1.,.86,fx+wob);
+  float bTop=bx(P.y,-20.,150.,30.), bMid=bx(P.y,420.,560.,40.), bBot=bx(P.y,630.,790.,35.);
+  float plume=smoothstep(420.,250.,P.y)*smoothstep(150.,300.,P.y)*smoothstep(.5,.95,fx)*.6;
+  float cl=fbm(vec2(P.x/90.,P.y/70.)+ci*7.3+uSeed);
+  float mask=(bTop*.35+bMid+bBot*.6+plume)*smoothstep(.36,.64,cl+.2*h11(ci+3.));
+  vec2 g=P/8.5; g.x+=.5*floor(g.y); vec2 fr=fract(g)-.5;
+  float dots=smoothstep(.45,.2,length(fr))*(.3+.7*h21(floor(g)+floor(uFrame/2.)*.13));
+  float blobs=smoothstep(.5,.58,vn(P/15.+ci*3.1+vec2(0.,uT*.45))*mask*1.7);
+  float a=mix(dots*mask*1.5,blobs*(.75+.25*dots),f);
+  vec3 cm=mix(vec3(.45,.9,.55),vec3(.95,.8,.3),smoothstep(.4,.7,vn(vec2(ci*1.7,P.y/50.))));
+  vec3 ct=mix(vec3(.2,.35,.9),vec3(.9,.3,.5),smoothstep(.5,.7,vn(P/60.+ci)));
+  vec3 cb=mix(vec3(.15,.4,.9),vec3(.5,.9,.95),smoothstep(.4,.7,vn(P/50.+ci*2.)));
+  vec3 c=(ct*bTop+cm*(bMid+plume)+cb*bBot)/max(bTop+bMid+bBot+plume,.001)*a*gap;
+  float bead=smoothstep(.06,.02,abs(fx-.93+wob))*step(.6,vn(vec2(ci,P.y/9.)))*bx(P.y,150.,430.,60.)*step(.4,h11(ci+9.));
+  c+=vec3(.9,.8,.2)*bead*.45;
+  c+=vec3(1.,.25,.4)*num(P,vec2(55.+colw*ci,590.),40.,3.,ci*3.+1.)*step(.35,h11(ci+5.))*(1.-.6*f)*smoothstep(.3,.5,vn(P/9.+ci));
+  c+=vec3(.6,.75,.2)*smoothstep(770.,795.,P.y)*vn(P/vec2(8.,20.));
+  return c;
+}`,
+
+/* stacks of soft orange lozenges; uVar=1 is the sharp blue/white flash variant */
+lozenge: `
+vec3 loz(vec2 P,vec4 r,float per,vec3 c1,vec3 c2,float sd){
+  float li=floor((P.y-r.y)/per), fy=fract((P.y-r.y)/per)-.5;
+  float xc=(r.x+r.z)*.5+(h11(li+sd)-.5)*16., hw=(r.z-r.x)*.5;
+  float d=length(vec2(max(abs(P.x-xc)-hw+per*.4,0.),fy*per))-per*.36;
+  float m=smoothstep(3.,-3.,d)*step(r.y,P.y)*step(P.y,r.w);
+  float tip=smoothstep(r.x+90.,r.x,P.x)*step(.5,h11(sd+2.));
+  return mix(c1,c2,tip)*m*(.75+.25*vn(P/vec2(60.,9.)+sd+floor(uT*6.)*.3));
+}
+vec3 lpal(float h){
+  float o=.3+.4*uT;
+  if(h<o) return vec3(1.,.33,.04);
+  if(h<o+.25) return vec3(.35,.65,1.);
+  if(h<o+.45) return vec3(.95,.93,1.);
+  return vec3(.95,.12,.08);
+}
+vec3 scene(vec2 P){
+  vec3 O=vec3(1.,.33,.04), Cr=vec3(1.,.85,.7); float per=48.;
+  float k=floor(uT*4.8);
+  vec3 a=lpal(h11(k+1.)),b=lpal(h11(k*1.3+2.)),d=lpal(h11(k*1.7+3.)),e=lpal(h11(k*2.1+4.));
+  if(uT<.45) per=26.;
+  if(uVar>.5){ per=24.; a=vec3(.35,.65,1.); b=vec3(1.,.4,.15); d=vec3(.9,.9,1.); e=vec3(.8,.6,.95); Cr=vec3(1.); k=0.; }
+  vec4 j1=vec4(1.,0.,1.,0.)*(h11(k*3.1)-.5)*110.+vec4(0.,0.,0.,1.)*(h11(k*3.7)-.5)*170.;
+  vec4 j2=vec4(1.,0.,1.,0.)*(h11(k*4.3)-.5)*110.+vec4(0.,0.,0.,1.)*(h11(k*4.9)-.5)*170.;
+  vec4 j3=vec4(1.,0.,1.,0.)*(h11(k*5.3)-.5)*110.+vec4(0.,0.,0.,1.)*(h11(k*5.9)-.5)*170.;
+  vec4 j4=vec4(1.,0.,1.,0.)*(h11(k*6.1)-.5)*110.+vec4(0.,0.,0.,1.)*(h11(k*6.7)-.5)*170.;
+  vec2 Q=P+vec2(0.,3.*sin(uFrame*2.1));
+  vec3 c=loz(Q,vec4(250.,40.,545.,330.)+j1,per,a,Cr,1.+k)+loz(Q,vec4(560.,65.,835.,430.)+j2,per,b,Cr,2.+k)
+        +loz(Q,vec4(925.,20.,1215.,330.)+j3,per,d,Cr,3.+k)+loz(Q,vec4(1325.,20.,1635.,355.)+j4,per,e,Cr,4.+k)
+        +loz(Q,vec4(1735.,10.,1960.,320.)+j1.zyxw*.5,per,vec3(1.,.6,.2),vec3(.3,.7,1.),5.+k);
+  c+=mix(vec3(.7,.95,1.),vec3(1.,.95,.8),vn(P/90.))*bx(P.x,70.,170.,35.)*smoothstep(460.,360.,P.y);
+  float st=smoothstep(722.,735.,P.y-10.*sin(P.x/400.));
+  vec3 sc=vec3(1.,.5,.03)*(.6+.5*vn(P/vec2(9.,5.)))*(.7+.3*vn(P/120.));
+  sc=mix(sc,vec3(.5,.04,0.),num(P,vec2(230.,762.),110.,18.,7.)*.85);
+  c+=sc*st*(1.-uVar);
+  return c;
+}`,
+
+/* tiny mirrored flare — a two-frame flash */
+symflare: `
+vec3 scene(vec2 P){
+  vec2 q=(P-vec2(960.,400.))*.62; q.y=abs(q.y);
+  float d1=length((q-vec2(-80.,0.))/vec2(150.,60.)), d2=length((q-vec2(110.,0.))/vec2(70.,55.));
+  float h=max(smoothstep(1.2,.3,d1),smoothstep(1.2,.3,d2))*(.6+.7*fbm(q/30.+uSeed));
+  h*=1.-bx(q.x,-150.,-30.,8.)*smoothstep(22.,14.,q.y);
+  return warm(h*.8)+vec3(.3,.2,.7)*smoothstep(.2,.0,abs(h-.22))*.35;
+}`,
+
+/* macro of glowing orange cells — a few-frame flash */
+bubbles: `
+vec3 vor(vec2 x){
+  vec2 n=floor(x), f=fract(x); float md=8., md2=8.; vec2 mid=n;
+  for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+    vec2 g=vec2(float(i),float(j)); vec2 r=g+h22(n+g)-f; float d=dot(r,r);
+    if(d<md){ md2=md; md=d; mid=n+g; } else if(d<md2){ md2=d; }
+  }
+  return vec3(sqrt(md),sqrt(md2),h21(mid));
+}
+vec3 scene(vec2 P){
+  float sd=uSeed+floor(uT*12.)*3.7;
+  vec2 q=P/vec2(46.,62.)*(.7+.6*P.x/1920.)+.5*vec2(fbm(P/200.+sd),fbm(P/200.+5.+sd));
+  vec3 v=vor(q+sd);
+  float cell=smoothstep(.56,.3,v.x), spec=smoothstep(.2,0.,v.x);
+  float lum=fbm(P/320.+sd*2.);
+  vec3 c=mix(vec3(.35,.02,0.),vec3(1.,.5,.05),cell)*(.2+1.3*lum)*(.25+.75*cell)+vec3(1.,.85,.5)*spec*lum*.8;
+  c+=vec3(.5,.2,.9)*smoothstep(.12,0.,abs(v.x-.5))*.35*lum;
+  c+=vec3(.2,.5,.9)*smoothstep(1700.,1900.,P.x)*cell*.4;
+  return c;
+}`,
+
+/* fine vertical phosphor comb */
+comb: `
+vec3 scene(vec2 P){
+  float per=19.6; float x=P.x+1.5*sin(P.y/37.); float xi=floor(x/per);
+  float lx=fract(x/per)-.5;
+  float line=smoothstep(.3,.12,abs(lx))*(.7+.3*sin(P.y*1.05+xi*2.));
+  float top=432.+10.*vn(vec2(P.x/30.,2.))+7.*h11(xi);
+  float body=smoothstep(top-4.,top+10.,P.y);
+  vec3 lc=vec3(0.); float solid=0., amp=1.;
+  if(P.x<1560.){ lc=vec3(1.,.55,.08); amp=.55*step(.4,fract(P.y/9.+h11(xi))); }
+  if(P.x<1400.){ lc=vec3(1.,.92,.75); amp=1.; }
+  if(P.x<1240.){ lc=vec3(1.,.62,.08); }
+  if(P.x<990.) { lc=vec3(0.); }
+  if(P.x<910.) { lc=vec3(.8,.45,.05); solid=.45; amp=.8; }
+  if(P.x<712.) { lc=vec3(.55,.75,.9); solid=.9; }
+  if(P.x<660.) { lc=vec3(1.,.72,.08); solid=0.; amp=1.; }
+  if(P.x<270.) { lc=vec3(.2,.7,.85); amp=.6*step(.5,fract(P.y/13.+h11(xi))); }
+  if(P.x<160.) { lc=vec3(.9,.95,1.); amp=1.; }
+  if(P.x<40.)  { lc=vec3(.6,.8,.95); solid=.8; }
+  float tex=.55+.6*vn(vec2(x/60.,P.y/160.)+uSeed)+.2*vn(vec2(xi,P.y/11.));
+  float lim=330.+900.*smoothstep(.15,1.,uT)+800.*smoothstep(1.,1.6,uT);
+  float ero=smoothstep(1.2,1.95,uT)*smoothstep(600.,1500.,P.x);
+  amp*=mix(1.,step(.42,vn(vec2(xi*.7,P.y/9.+floor(uFrame/2.)))),ero);
+  tex*=.85+.3*h11(xi+floor(uFrame/2.)*3.);
+  vec3 c=lc*mix(line,1.,solid)*amp*body*tex*smoothstep(lim+25.,lim-25.,P.x+30.*vn(vec2(P.y/40.,uT*3.)));
+  c+=vec3(.7,.33,.03)*smoothstep(80.,0.,P.y+40.*vn(vec2(P.x/50.,uT)))*smoothstep(1150.,1500.,P.x)*smoothstep(.7,1.8,uT);
+  c*=1.-.8*smoothstep(110.,20.,length((P-vec2(960.,820.))*vec2(1.,1.2)));
+  c+=vec3(.5,.22,.02)*exp(-max(top-P.y,0.)/38.)*(1.-body)*bx(P.x,660.,1300.,60.)*.6;
+  float tick=smoothstep(.3,.08,abs(lx)+max(P.y-8.,0.)/90.)*smoothstep(34.,26.,P.y)
+            *(.35+.65*smoothstep(.3,.55,vn(vec2(x/70.,1.+uSeed))));
+  c+=vec3(.25,.8,.9)*tick*bx(P.x,10.,1700.,10.);
+  c+=vec3(.75,.9,1.)*numV(P,vec2(172.,792.),68.,2.,3.)*.9;
+  c+=vec3(1.,.7,.2)*smoothstep(26.,8.,length((P-vec2(1265.,385.))*vec2(.7,1.)))*.7;
+  return c;
+}`,
+
+/* stacked cream-to-orange cells with a cyan fringe, on dusty navy */
+cells: `
+vec3 cellcol(vec2 P,float x0,float x1,float sd,vec3 tint){
+  float per=70.; float yy=P.y+6.*sin(P.x/90.+sd)+sd*13.; float fy=fract(yy/per);
+  float sep=smoothstep(0.,.06,fy)*smoothstep(1.,.94,fy);
+  float t=P.y/800.;
+  float fr=(.3+.7*fbm(vec2(P.y/220.,sd+uT*.3)))*(60.+25.*uT)*smoothstep(.05,.45,t)*smoothstep(.95,.6,t);
+  float xr=x1-fr+55.*smoothstep(600.,800.,P.y);
+  float body=smoothstep(x0-4.,x0+6.,P.x)*smoothstep(xr+40.,xr-12.,P.x);
+  vec3 g=mix(vec3(.86,.85,.74),vec3(1.,.74,.1),smoothstep(.15,.5,t));
+  g=mix(g,vec3(1.,.5,.02),smoothstep(.55,.95,t))*tint;
+  vec3 c=g*body*sep*(.85+.2*vn(P/vec2(50.,8.)+sd));
+  float fz=smoothstep(xr-25.,xr+30.,P.x)*smoothstep(x1+75.,x1-5.,P.x);
+  c+=mix(vec3(.2,.78,.7),vec3(.04,.2,.7),smoothstep(xr,x1+60.,P.x))*fz*sep*.9;
+  c+=vec3(1.,.3,.1)*bx(P.x,x0-9.,x0,4.)*.45;
+  c+=vec3(1.,.45,0.)*smoothstep(560.,800.,P.y)*bx(P.x,x0-25.,x1+25.,30.)*(1.-body)*sep*.8;
+  return c;
+}
+vec3 scene(vec2 P){
+  vec3 c=vec3(.004,.012,.06)*(.5+1.1*fbm(P/300.+uSeed))*smoothstep(250.,620.,abs(P.x-430.)+300.);
+  vec3 tl=mix(vec3(1.,.95,.5),vec3(.6,1.,.45),smoothstep(.3,1.2,uT)); tl=mix(tl,vec3(1.,.22,.08),smoothstep(1.55,2.,uT));
+  c+=(cellcol(P,60.,300.,1.,tl)+cellcol(P,585.,810.,2.,vec3(1.))+cellcol(P,1625.,1885.,3.,vec3(1.)))*min(.6+.3*uT,1.05);
+  c+=vec3(1.,.8,.3)*(num(P,vec2(830.,-22.),44.,7.,4.)+num(P,vec2(1450.,-22.),44.,4.,6.))*.8;
+  return c;
+}`,
+
+/* a wide colour column cut by dark slits */
+slitcol: `
+vec3 slit(vec2 P,float x0,float x1,float sd,float kind){
+  float u=(P.x-x0)/(x1-x0);
+  float uu=u+.09*sin(P.y/150.+uT*1.6+sd)+(P.y-400.)/800.*.12*uT;
+  float m=smoothstep(0.,.06,u)*smoothstep(1.005,.99,u);
+  vec3 g=mix(vec3(.15,.5,.9),vec3(.9,.5,.75),smoothstep(.1,.28,u));
+  g=mix(g,vec3(1.,.74,.05),smoothstep(.25,.42,uu));
+  g=mix(g,vec3(1.,.72,.4),smoothstep(.55,.8,uu));
+  g=mix(g,vec3(.95,.9,.8),smoothstep(.85,.95,u));
+  if(kind>.5){
+    g=mix(vec3(.1,.45,.8),vec3(.1,.65,.35),smoothstep(100.,500.,P.y));
+    g=mix(g,vec3(.95,.8,.2),smoothstep(.65,1.,u)*smoothstep(0.,300.,P.y));
+  }
+  float fy=fract((P.y+20.+sd*30.)/92.)-.5;
+  float th=.11*(1.-.8*u)+.012;
+  float sl=smoothstep(th,th+.025,abs(fy));
+  g+=.3*smoothstep(.12,0.,fy-th)*step(0.,fy)*smoothstep(.4,1.,u);
+  g*=.7+.45*fbm(vec2(u*3.,P.y/200.+uT*.5)+sd);
+  return g*m*sl;
+}
+vec3 scene(vec2 P){
+  vec3 c=vec3(.003,.008,.04)*(.5+1.1*fbm(P/260.+uSeed));
+  c+=slit(P,760.,1172.,1.,0.)+slit(P,1665.,1960.,2.,1.);
+  float fy=fract((P.y+50.)/92.)-.5; float bands=smoothstep(.1,.16,abs(fy));
+  c+=vec3(.02,.05,.22)*smoothstep(230.,120.,P.x)*bands;
+  c+=vec3(.85,.04,.02)*exp(-length((P-vec2(140.,385.))/vec2(70.,60.)))*bands*smoothstep(240.,150.,P.x);
+  vec3 y=vec3(1.,.8,.2);
+  c+=y*(num(P,vec2(505.,764.),64.,3.,1.)+num(P,vec2(1150.,764.),64.,2.,2.)+num(P,vec2(1385.,770.),60.,2.,3.)+num(P,vec2(1565.,770.),60.,2.,4.))*.85;
+  return c;
+}`,
+
+/* field of cyan dots over red, in vertical panels */
+dotfield: `
+vec3 scene(vec2 P){
+  float pid=step(390.,P.x)+step(820.,P.x)+step(1260.,P.x)+step(1570.,P.x);
+  vec2 q=P; q.x+=12.*sin(P.y/130.+pid*2.);
+  float seam=min(min(abs(q.x-390.),abs(q.x-820.)),min(abs(q.x-1260.),abs(q.x-1570.)));
+  vec2 g=q/24.+1.1*vec2(fbm(q/90.+pid*5.),fbm(q/90.+9.+pid));
+  vec2 id=floor(g), f=fract(g)-.5; vec2 j=(h22(id+pid*13.)-.5)*.55;
+  float dotm=smoothstep(.34,.12,length(f-j))*(.45+.8*h21(id+floor(uFrame/2.)*.1));
+  float late=smoothstep(.7,1.35,uT);
+  float up=smoothstep(540.,330.,P.y+110.*fbm(P/200.+pid));
+  float glow=fbm(P/250.+pid*3.+uSeed);
+  vec3 c=mix(vec3(.02,.07,.3),vec3(.1,.42,.6),glow)*up*.7*(1.-.55*smoothstep(.7,1.35,uT));
+  c+=vec3(.5,.8,.95)*smoothstep(380.,0.,length((P-vec2(1400.,300.))*vec2(1.,.7)))*.45*up;
+  c+=mix(vec3(.55,.95,.9),vec3(.5,.95,.55),late)*dotm*up*(.35+1.0*glow);
+  float red=smoothstep(.5,.68,vn(P/7.+3.)*.6+vn(P/3.)*.4);
+  c+=vec3(.5,.02,.03)*red*(1.-up)*(.45+.7*fbm(P/160.))*(1.-late);
+  c+=vec3(.5,.15,.6)*dotm*(1.-up)*bx(P.y,300.,540.,60.)*.6;
+  c*=smoothstep(0.,10.,seam);
+  c+=vec3(.5,.9,.4)*bx(seam,9.,15.,3.)*.25*up;
+  return c;
+}`,
+
+/* a small glitching scan block throwing a fan of blue dust */
+glitchbar: `
+vec3 scene(vec2 P){
+  vec3 c=vec3(0.,.008,.03);
+  float t=floor(uT*8.);
+  float by=floor(P.y/6.); float seg=floor(P.x/(40.+80.*h11(by*.37+t*.01)));
+  float r=h21(vec2(seg,floor(P.y/(12.+30.*h11(seg)))+t));
+  float env=bx(P.x,345.+90.*h11(by+t),1130.-90.*h11(by+5.+t*1.3),3.)*smoothstep(75.,10.,abs(P.y-385.)+30.*h11(seg*3.+1.));
+  float lines=.5+.5*step(.5,fract(P.y/5.));
+  float cl=step(.3,fract(P.x/(8.+10.*h11(seg+2.))));
+  float core=smoothstep(14.,2.,abs(P.y-386.));
+  c+=mix(vec3(.1,.35,.8),vec3(.85,.95,1.),r)*env*lines*cl*(.35+.9*r+core);
+  vec2 d=P-vec2(1130.,385.); float ang=abs(d.y)/max(d.x,1.);
+  float fan=step(0.,d.x)*smoothstep(.75,.1,ang)*smoothstep(0.,300.,d.x);
+  float sp=smoothstep(.7,.95,vn(P/3.+uSeed))*.7+.12;
+  c+=vec3(.05,.2,.7)*fan*sp*(.3+smoothstep(500.,900.,d.x))*(.55+.6*h11(t));
+  c+=vec3(.03,.12,.6)*smoothstep(1600.,1920.,P.x)*(.4+.6*vn(vec2(atan(d.y,d.x)*90.,1.)));
+  c+=vec3(.2,.5,.9)*smoothstep(.985,1.,vn(P/4.+7.))*.5;
+  c+=vec3(1.,.6,.2)*numV(P,vec2(405.,540.),14.,9.,3.)*.8;
+  return c;
+}`,
+
+/* segmented vertical bars crossed by bands of light */
+gridbands: `
+vec3 scene(vec2 P){
+  float per=27.3; float bi=floor(P.x/per), fx=fract(P.x/per);
+  float bar=smoothstep(0.,.1,fx)*smoothstep(.86,.76,fx);
+  float bs=bi+floor(uT*7.);
+  float gid=floor(bs/6.+.5*h11(floor(bs/6.)));
+  float hue=h11(gid+uSeed);
+  float b1=bx(P.y,-20.,128.+8.*h11(gid),4.), b2=bx(P.y,242.+10.*h11(gid+1.),518.-12.*h11(gid+2.),4.), b3=bx(P.y,618.+8.*h11(gid+3.),830.,4.);
+  float c1=exp(-abs(P.y-20.)/25.), c2=exp(-abs(P.y-382.)/28.), c3=exp(-abs(P.y-745.)/25.);
+  vec3 cool=mix(vec3(.25,.55,.85),vec3(.75,.88,1.),hue), hot=vec3(1.,.6,.1);
+  if(hue>.85) cool=vec3(.9,.55,.15);
+  float st=.35+.6*vn(vec2(gid*3.,P.y/5.+floor(uT*12.)))+.4*vn(vec2(P.x/40.,P.y/3.))+.5*h11(bi*1.3+floor(uT*8.));
+  vec3 c=(mix(cool,hot,c2)*b2*(.5+1.3*c2)+mix(cool,hot,c1)*b1*(.4+c1)+mix(cool,hot,c3)*b3*(.4+c3))*bar*st*.7*(.6+.6*abs(sin(uT*2.6+.6)))*(.88+.24*h11(uFrame));
+  c+=vec3(1.,.8,.5)*exp(-abs(P.y-382.)/9.)*.55*st;
+  c+=vec3(.004,.01,.05);
+  return c;
+}`,
+
+/* rows of blue cells top and bottom of a black field */
+bluecells: `
+vec3 scene(vec2 P){
+  float per=107.; float cx=(P.x-80.)/per; float ci=floor(cx), fx=fract(cx);
+  float bar=smoothstep(0.,.04,fx)*smoothstep(.84,.8,fx)*bx(P.x,85.,1890.,5.);
+  float top=bx(P.y,10.,182.,5.), bot=smoothstep(590.,625.,P.y+20.*h11(ci));
+  vec3 blue=vec3(.05,.33,.8);
+  float k=floor(uT*5.);
+  float hb=smoothstep(13.,8.,abs(P.y-mix(88.,32.,step(.5,h11(floor(ci/3.)+k*7.)))))*(.6+.6*h11(ci*3.+floor(uT*12.)));
+  float l2=smoothstep(8.,4.,abs(P.y-130.))*.5+smoothstep(8.,4.,abs(P.y-160.))*.6+smoothstep(7.,3.,abs(P.y-55.))*.25;
+  vec3 c=(blue*(.45+.55*vn(vec2(ci,P.y/30.)))+vec3(.85,.95,1.)*hb+vec3(.3,.7,1.)*l2)*bar*top;
+  float l3=smoothstep(7.,3.,abs(P.y-640.))*step(.55,h11(floor(ci/2.)+k*3.+3.))+smoothstep(7.,3.,abs(P.y-752.))*.6;
+  c+=(blue*(.2+.5*vn(vec2(ci*2.,P.y/25.)))+vec3(.3,.7,1.)*l3)*bar*bot*(.5+.5*smoothstep(600.,800.,P.y));
+  c+=vec3(1.,.95,.85)*smoothstep(16.,8.,length((P-vec2(1095.,190.))*vec2(.6,1.)));
+  c=mix(c,c.gbr*1.2,smoothstep(70.,0.,P.x)+smoothstep(1850.,1920.,P.x));
+  return c;
+}`,
+
+/* a column of glowing orange bars with white-hot cores */
+glowbars: `
+vec3 gb(vec2 P,float y,float b){
+  vec2 q=P-vec2(1125.,y); q+=6.*vec2(fbm(P/50.+y),fbm(P/50.+y+7.))-3.;
+  float d=length(max(abs(q)-vec2(85.,4.),0.))-14.;
+  float core=smoothstep(2.,-8.,d), halo=exp(-max(d,0.)/14.), ring=exp(-abs(d-10.)/3.);
+  float kk=smoothstep(.8,2.,uT)*smoothstep(-100.,700.,y); core*=1.-kk; halo*=1.-.6*kk;
+  b*=.9+.16*h11(uFrame+y);
+  return (vec3(1.,.4,.03)*halo*.9+vec3(1.,.55,.1)*ring*.4+vec3(1.,.95,.8)*core*smoothstep(.4,.9,b))*b;
+}
+vec3 scene(vec2 P){
+  vec3 c=gb(P,22.,1.)+gb(P,70.,1.)+gb(P,160.,1.)+gb(P,250.,.6)+gb(P,300.,.42)+gb(P,347.,.3)
+        +gb(P,500.,.5)+gb(P,545.,.75)+gb(P,625.,1.)+gb(P,695.,1.)+gb(P,750.,.6);
+  c+=vec3(.25,.07,0.)*(gb(P-vec2(260.,0.),30.,1.).r+gb(P-vec2(260.,0.),70.,1.).r)*.12;
+  c+=vec3(1.,.6,.15)*numV(P,vec2(986.,252.),17.,7.,4.)*.9;
+  c+=vec3(.2,.5,.9)*bx(P.x,1018.,1030.,3.)*bx(P.y,95.,240.,20.)*.6;
+  c+=vec3(1.,.4,.1)*smoothstep(.9,.97,vn(vec2(3.,P.y/9.)))*bx(P.x,1843.,1853.,2.)*.8;
+  return c;
+}`,
+
+/* an amber barcode strip */
+barcode: `
+vec3 scene(vec2 P){
+  float x=P.x;
+  float a=h11(floor(x/62.)+uSeed), b=h11(floor(x/23.)+3.), cc=h11(floor(x/9.)+7.);
+  float pinch=1.-.35*smoothstep(150.,0.,abs(P.y-372.))*step(.5,h11(floor(x/62.)+9.));
+  float on=step(.12,a)*step(.3,b)*step(.15,cc)*step(abs(fract(x/62.)-.5),.5*pinch);
+  float strip=bx(P.y,222.,522.,5.);
+  float stripes=.4+.6*step(.42,vn(vec2(floor(x/62.)*3.,P.y/7.)));
+  float br=.5+.8*h11(floor(x/23.)+11.+floor(uT*7.)*step(.55,h11(floor(x/23.)+2.)));
+  float hot=br*stripes+.3*exp(-abs(P.y-500.)/40.)+.3*exp(-abs(P.y-240.)/30.);
+  vec3 amber=mix(vec3(1.,.55,.05),vec3(1.,.9,.6),smoothstep(.8,1.3,hot));
+  vec3 c=amber*on*strip*stripes*br;
+  c+=vec3(.5,.25,.02)*strip*.22*(1.-on)*step(.5,a);
+  float r1=bx(P.y,603.,630.,3.), r2=bx(P.y,690.,720.,3.);
+  float d1=step(.45,h11(floor(x/14.)+20.))*step(.3,h11(floor(x/90.)+21.));
+  float d2=step(.4,h11(floor(x/11.)+30.))*step(.2,h11(floor(x/120.)+31.));
+  c+=vec3(1.,.62,.1)*(r1*d1+r2*d2)*(.6+.4*vn(P/vec2(30.,3.)));
+  c=mix(c,c.gbr*vec3(.6,1.,.8),smoothstep(60.,0.,P.x));
+  c+=vec3(.2,.5,1.)*num(P,vec2(260.,505.),18.,90.,4.)*step(.62,h11(floor((P.x-260.)/42.)));
+  return c;
+}`,
+
+/* blurry yellow-green blobs */
+yblobs: `
+float bl(vec2 P,vec2 c,vec2 r){ return smoothstep(1.,.15,length((P-c)/(r*1.5))); }
+vec3 scene(vec2 P){
+  vec2 q=P+26.*vec2(fbm(P/90.+uSeed),fbm(P/90.+4.))-13.;
+  float h=bl(q,vec2(200.,255.),vec2(125.,120.))+.55*bl(q,vec2(205.,105.),vec2(115.,95.))
+         +bl(q,vec2(695.,275.),vec2(125.,105.))+.65*bl(q,vec2(690.,110.),vec2(125.,95.))
+         +1.1*smoothstep(.15,1.1,uT)*bl(q,vec2(1170.,40.),vec2(195.,175.))+1.25*bl(q,vec2(1650.,265.),vec2(145.,135.))
+         +.4*bl(q,vec2(1650.,95.),vec2(90.,70.))
+         +.5*bl(q,vec2(195.,825.),vec2(115.,90.))+.5*bl(q,vec2(650.,830.),vec2(110.,90.))
+         +.55*bl(q,vec2(1160.,835.),vec2(120.,90.))+.8*bl(q,vec2(1640.,830.),vec2(125.,90.));
+  h*=1.-.28*smoothstep(.4,.8,fbm(P/42.+2.+uT*.2))*step(P.x,900.);
+  h*=.5+.42*uT;
+  vec3 c=mix(vec3(.22,.3,.02),vec3(.95,.8,.2),smoothstep(.12,.7,h));
+  c=mix(c,vec3(1.,.97,.8),smoothstep(.8,1.25,h));
+  return c*smoothstep(0.,.25,h);
+}`,
+
+/* pale cyan orbs with green halos */
+orbs: `
+float bl(vec2 P,vec2 c,vec2 r){ return smoothstep(1.,.1,length((P-c)/(r*1.25))); }
+vec3 scene(vec2 P){
+  vec2 q=P+22.*vec2(fbm(P/110.+uSeed),fbm(P/110.+4.))-11.;
+  vec2 qa=q+vec2(-40.*uT,250.*uT), qb=q+vec2(85.*uT,70.*uT);
+  float h1=bl(qa,vec2(430.,520.),vec2(250.,230.))+bl(qa,vec2(470.,1180.),vec2(240.,220.)), h2=bl(qa,vec2(430.,120.),vec2(240.,210.)), h3=bl(qb,vec2(1390.,750.),vec2(280.,260.));
+  float tex=.75+.4*fbm(P/60.+3.);
+  vec3 c=mix(vec3(.02,.3,.12),vec3(.3,.75,.5),smoothstep(.1,.5,h1))*smoothstep(0.,.25,h1);
+  c=mix(c,vec3(.93,.97,.85),smoothstep(.5,.95,h1*tex));
+  vec3 c2=mix(vec3(.05,.25,.6),vec3(.55,.8,.95),smoothstep(.15,.7,h2*tex))*smoothstep(0.,.25,h2);
+  vec3 c3=mix(vec3(.02,.3,.1),vec3(.35,.8,.55),smoothstep(.1,.5,h3))*smoothstep(0.,.25,h3);
+  c3=mix(c3,vec3(.9,.98,.95),smoothstep(.5,.9,h3*tex));
+  c+=c2+c3;
+  c+=vec3(.3,.8,.9)*smoothstep(.975,1.,vn(P/9.+uSeed))*bx(P.x,650.,1100.,80.)*.9;
+  return c;
+}`,
+
+/* horizontal comets fading cyan to pink to red */
+comets: `
+vec3 comet(vec2 P,float y,float x1,float th,float sd){
+  x1=200.+(x1-200.)*min(.7+.2*uT,1.05); th*=.75+.2*uT;
+  float u=clamp((P.x-200.)/(x1-200.),0.,1.);
+  float yy=P.y-y-18.*u+8.*fbm(vec2(P.x/160.,sd+uT*.3));
+  float hw=th*(1.-.8*u);
+  float body=smoothstep(hw,hw*.2,abs(yy))*smoothstep(172.,212.,P.x)*smoothstep(x1+10.,x1-70.,P.x);
+  vec3 g=mix(vec3(.6,.88,1.),vec3(.3,.5,1.),smoothstep(0.,.3,u));
+  g=mix(g,vec3(.9,.45,.85),smoothstep(.3,.6,u));
+  g=mix(g,vec3(1.,.1,.05),smoothstep(.6,.9,u));
+  g=mix(g,vec3(1.,.1,.12),smoothstep(0.,hw,yy)*smoothstep(.15,.5,u)*.85);
+  return g*body*min(.5+.35*uT,1.1);
+}
+vec3 scene(vec2 P){
+  vec3 c=comet(P,128.,1470.,75.,1.)+comet(P,372.,1350.,80.,2.);
+  vec3 big=comet(P,665.,1330.,170.,3.);
+  big*=.8+.5*smoothstep(.55,.8,vn(P/vec2(9.,5.)+uSeed));
+  c+=big;
+  c+=vec3(.02,.05,.3)*smoothstep(30.,0.,abs(P.x-165.))*.8;
+  c+=vec3(.3,.7,.9)*smoothstep(.93,.99,vn(vec2(2.,P.y/7.)))*bx(P.x,1515.,1530.,3.);
+  return c;
+}`,
+
+/* mirrored thermal bands. uVar: 0 green-left/orange-right, 1 flipped, 2 red-magenta */
+mirror: `
+vec3 scene(vec2 P){
+  vec2 q=P; if(uVar>.5&&uVar<1.5) q.x=1920.-q.x;
+  float ay=abs(q.y-400.);
+  vec3 c=vec3(0.);
+  if(uVar<1.5){
+    float xs=q.x+75.*uT;
+    float st=45.+.07*xs+55.*smoothstep(215.,255.,xs)+60.*smoothstep(470.,512.,xs)+60.*smoothstep(722.,762.,xs)+55.*smoothstep(975.,1015.,xs);
+    float wall=985.-120.*uT;
+    float d=ay-st;
+    float lm=smoothstep(wall+12.,wall-10.,q.x+ay*ay/9000.);
+    vec3 g=mix(vec3(.9,.72,.32),vec3(.08,.45,.27),smoothstep(8.,95.,d));
+    float a=smoothstep(-14.,12.,d)*smoothstep(300.,40.,d);
+    c+=g*a*lm*(.7+.3*smoothstep(700.,0.,q.x));
+    c+=vec3(.9,.8,.35)*smoothstep(5.,1.,abs(q.x+ay*ay/9000.-wall))*smoothstep(50.,150.,ay)*.7;
+    float cxv=1610.+18.*sin(uT*1.7)-410.*pow(ay/400.,1.25+.06*sin(uT*1.3));
+    float dd=q.x-cxv;
+    vec3 o=mix(vec3(1.,.3,.03),vec3(.95,.7,.25),smoothstep(60.,330.,dd));
+    o=mix(o,vec3(.3,.5,.32),smoothstep(260.,430.,dd)*.65);
+    float oa=smoothstep(-80.,45.,dd)*(.3+.7*smoothstep(430.,140.,dd));
+    c+=o*oa;
+    vec3 nc=vec3(1.,.5,.12);
+    float xx=uVar>.5?1920.-P.x:P.x;
+    c+=nc*(num(vec2(xx,P.y),vec2(490.,756.),62.,3.,1.)+num(vec2(xx,P.y),vec2(1125.,756.),62.,2.,2.)
+          +num(vec2(xx,P.y),vec2(1390.,762.),60.,2.,3.)+num(vec2(xx,P.y),vec2(1565.,762.),60.,2.,4.)
+          +num(vec2(xx,P.y),vec2(810.,-24.),56.,2.,5.)+num(vec2(xx,P.y),vec2(965.,-24.),56.,3.,6.))*(uVar>.5?.25:.85);
+  } else {
+    float lob=smoothstep(190.,420.,ay+70.*sin(q.x/150.+1.+uT*1.3)+50.*fbm(q/130.+uSeed+uT*.25));
+    float gapx=1.-.9*bx(q.x,385.,405.,6.);
+    vec3 l=mix(vec3(.5,0.,.42),vec3(.78,.03,0.),smoothstep(.3,.9,lob*(.6+.6*fbm(q/200.+3.))))*lob*gapx;
+    c+=l*.7*smoothstep(1180.,900.,q.x);
+    float nx=1330.-70.*uT;
+    float arm=q.x>nx?abs(ay-(125.+20.*sin(uT*2.))*smoothstep(nx,nx+190.,q.x)):abs(ay-(nx-q.x)*1.45);
+    float band=smoothstep(95.,25.,arm);
+    float outer=smoothstep(1480.,1700.,q.x)*smoothstep(60.,200.,ay)*.45;
+    c+=vec3(.8,.18,.06)*max(band,outer)*smoothstep(1150.,1300.,q.x);
+    c*=.8+.3*fbm(q/22.);
+    c+=vec3(1.,.5,.12)*(num(P,vec2(630.,14.),34.,5.,1.)+num(P,vec2(590.,748.),30.,6.,2.)+num(P,vec2(1520.,752.),26.,7.,3.))*.6;
+  }
+  return c;
+}`,
+
+/* a small dim stack of yellow bars with a haze below */
+dimbars: `
+vec3 scene(vec2 P){
+  float li=floor((P.y-55.)/28.), fy=fract((P.y-55.)/28.);
+  float bar=smoothstep(.5,.25,abs(fy-.5)*2.)*bx(P.x,918.,1003.,6.)*bx(P.y,50.,312.,4.);
+  float br=smoothstep(-2.,9.,li)*(.5+.5*h11(li));
+  vec3 c=vec3(1.,.8,.1)*bar*br*(.8+.2*vn(P/vec2(12.,3.)));
+  c+=vec3(.5,.42,.02)*exp(-length((P-vec2(960.,330.))/vec2(170.,260.))*1.6)*smoothstep(150.,330.,P.y)*.9;
+  c+=vec3(.3,.09,.01)*smoothstep(.35,.7,fbm(P/vec2(350.,260.)+uSeed))*smoothstep(1000.,1350.,P.x);
+  float gb=smoothstep(.5,.25,abs(fy-.5)*2.)*bx(P.x,1040.,1240.,20.)*bx(P.y,150.,260.,20.);
+  c+=vec3(.2,.13,.01)*gb*.5;
+  c*=min(.3+.55*uT,1.15)*(.94+.12*h11(uFrame));
+  return c;
+}`,
+
+/* an over-exposed band of orange light, flickering */
+blaze: LOGO + `
+vec3 scene(vec2 P){
+  float fl=.75+.35*h11(uFrame);
+  float col=vn(vec2(P.x/14.,1.+uSeed))*.6+vn(vec2(P.x/45.,3.))*.5;
+  float rows=exp(-pow((P.y-330.)/150.,2.))*1.25+exp(-pow((P.y-140.)/60.,2.))*.6*col+exp(-pow((P.y-490.)/55.,2.))*.7*col;
+  float sky=step(.5,vn(vec2(P.x/11.,floor(P.y/60.)+floor(uFrame/2.))))*.3;
+  float h=rows*(.45+.75*col+sky)*fl*(1.75-.6*uT);
+  float li=step(.42,h21(vec2(floor(P.x/12.),floor(P.y/38.))))*smoothstep(.5,.15,abs(fract(P.x/12.)-.5))*smoothstep(.5,.2,abs(fract(P.y/38.)-.5));
+  h=mix(h,rows*(li*1.25+.12)*fl,smoothstep(.5,1.8,uT));
+  vec3 c=mix(vec3(.5,.12,0.),vec3(1.,.55,.08),smoothstep(.1,.6,h));
+  c=mix(c,vec3(1.,.95,.8),smoothstep(.7,1.3,h));
+  c*=smoothstep(.02,.3,h)+.14*smoothstep(700.,200.,abs(P.y-330.)*2.);
+
+  /* title: slanted slab lettering with scan slits, amber glow and a wide flare */
+  const float H=78., SL=.30;
+  float k=smoothstep(1.3,2.5,uT);
+  vec2 p=vec2((Q.x-960.-SL*(400.-Q.y))/H+LOGO_W*.5,(Q.y-400.)/H+.5);
+  float d=logoD(p);
+  float m=smoothstep(.014,-.014,d);
+  float st=smoothstep(.1,.18,abs(fract(p.y*12.)-.5));
+  float ly=(p.y-.46)*H;                              /* the line that runs through the whole title */
+  float cut=smoothstep(2.2,4.2,abs(ly));
+  float lx=abs(Q.x-960.)-LOGO_W*.5*H;
+  float line=exp(-ly*ly/1.6)*smoothstep(330.,-40.,lx);
+  float tex=.72+.5*vn(vec2(p.x*7.,p.y*46.))-.25*step(.93,h21(floor(vec2(p.x*60.,p.y*80.))));
+  vec3 tc=mix(vec3(1.,.55,.12),vec3(.95,.3,.02),clamp(p.y,0.,1.))*tex;
+  vec3 logo=tc*m*(.04+.96*st)*.95*cut;
+  logo+=vec3(1.,.72,.3)*line*1.5+vec3(1.,.3,.03)*exp(-abs(ly)/9.)*smoothstep(420.,-40.,lx)*.35;
+  logo+=vec3(1.,.28,.02)*exp(-max(d,0.)*6.)*.3;
+  vec2 fq=Q-vec2(1085.,350.);
+  float burst=1.+2.2*exp(-pow((uT-1.95)/.3,2.));
+  logo+=vec3(1.,.3,.03)*(exp(-pow(fq.y/34.,2.))*exp(-abs(fq.x)/430.)*.5+exp(-dot(fq,fq)/9000.)*.45)*burst;
+  logo+=vec3(.5,.1,0.)*exp(-pow((Q.y-392.)/95.,2.))*exp(-pow((Q.x-960.)/700.,2.))*.25;
+  c=c*mix(1.,.05,k)+logo*k*(.93+.07*h11(uFrame));
+  return c;
+}`,
+
+black: `vec3 scene(vec2 P){ return vec3(0.); }`
+};
+
+/* Shot list. d = seconds, f = defocus 0..1, b = bloom, v = variant.
+   Durations follow the measured cut rhythm: ~2 s holds with short flash inserts. */
+const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const SHOTS = [
+  { s: 'flame',     d: 2.00, f: .24, b: .9,  dust: .15 },
+  { s: 'scancol',   d: 2.41, f: .05, b: .7,  dust: .3, glitch: t => 260 * Math.max(0, 1 - t / 0.5) },
+  { s: 'scanblock', d: 0.67, f: .06, b: .4,  gain: .09 },
+  { s: 'scanblock', d: 1.83, f: .06, b: .7 },
+  { s: 'dots',      d: 2.50, f: t => .34 * (1 - ss(.4, 2.1, t)) + .08, b: 1.0 },
+  { s: 'lozenge',   d: 2.00, f: .58, b: .9 },
+  { s: 'lozenge',   d: 0.42, f: .10, b: .7, v: 1 },
+  { s: 'symflare',  d: 0.083, f: .3, b: 1.2 },
+  { s: 'bubbles',   d: 0.25, f: .14, b: .8 },
+  { s: 'comb',      d: 2.00, f: .07, b: .8 },
+  { s: 'cells',     d: 2.00, f: .12, b: .8,  dust: 1 },
+  { s: 'slitcol',   d: 2.00, f: .16, b: .8,  dust: 1 },
+  { s: 'dotfield',  d: 2.09, f: t => .05 + .55 * (1 - ss(.04, .14, t)), b: .9 },
+  { s: 'glitchbar', d: 2.08, f: t => .04 + .5 * (1 - ss(.1, .5, t)), b: .9,  dust: .8 },
+  { s: 'gridbands', d: 1.92, f: .10, b: .9,  dust: .3 },
+  { s: 'gridbands', d: 0.16, f: .06, b: .9,  glitch: t => 260, seedOff: 5 },
+  { s: 'bluecells', d: 2.00, f: .12, b: .9 },
+  { s: 'glowbars',  d: 2.00, f: .08, b: 1.3 },
+  { s: 'barcode',   d: 2.00, f: t => .1 + .35 * (1 - ss(0, .3, t)), b: 1.0 },
+  { s: 'yblobs',    d: 2.00, f: .72, b: .8 },
+  { s: 'orbs',      d: 2.00, f: .55, b: .8,  dust: .3 },
+  { s: 'comets',    d: 2.00, f: .42, b: .8 },
+  { s: 'mirror',    d: 2.00, f: .36, b: .6, v: 0 },
+  { s: 'mirror',    d: 2.00, f: .40, b: .6, v: 1 },
+  { s: 'mirror',    d: 2.00, f: .34, b: .6, v: 2 },
+  { s: 'dimbars',   d: 2.00, f: .10, b: 1.4 },
+  { s: 'blaze',     d: 4.50, f: t => .04 + .13 * (1 - ss(1.5, 2.4, t)) + .6 * (1 - ss(.2, 1.9, t)), b: 1.2, noHue: 1 },
+  { s: 'black',     d: 1.20, f: 0,   b: 0 }
+];
+const FPS = 24;
+
+const VERT = 'attribute vec2 a; void main(){ gl_Position=vec4(a,0.,1.); }';
+const DOWN = `
+precision highp float; uniform sampler2D uTex; uniform vec2 uTexel, uSize;
+void main(){
+  vec2 uv=gl_FragCoord.xy/uSize;
+  vec3 c=texture2D(uTex,uv).rgb*4.;
+  c+=texture2D(uTex,uv+uTexel*vec2(1.,1.)).rgb+texture2D(uTex,uv+uTexel*vec2(-1.,1.)).rgb
+    +texture2D(uTex,uv+uTexel*vec2(1.,-1.)).rgb+texture2D(uTex,uv+uTexel*vec2(-1.,-1.)).rgb;
+  gl_FragColor=vec4(c/8.,1.);
+}`;
+const COMP = `
+precision highp float;
+uniform sampler2D uS,uB1,uB2,uB3,uB4;
+uniform vec2 uPic,uOff;
+uniform float uFocus,uBloom,uDust,uFrame,uGain,uSeed;
+float h11(float n){ return fract(sin(n*127.1)*43758.5453); }
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+vec3 ca(sampler2D t,vec2 uv,vec2 d){ return vec3(texture2D(t,uv+d).r,texture2D(t,uv).g,texture2D(t,uv-d).b); }
+void main(){
+  vec2 uv=(gl_FragCoord.xy-uOff)/uPic;
+  if(uv.x<0.||uv.y<0.||uv.x>1.||uv.y>1.){ gl_FragColor=vec4(0.,0.,0.,1.); return; }
+  uv+=(vec2(h11(uFrame),h11(uFrame+9.))-.5)*.0007;                 // gate weave
+  vec2 d=(uv-.5)*.003;                                             // lateral chromatic aberration
+  vec3 s=ca(uS,uv,d), b1=ca(uB1,uv,d), b2=ca(uB2,uv,d*1.5);
+  vec3 b3=texture2D(uB3,uv).rgb, b4=texture2D(uB4,uv).rgb;
+  float f=uFocus*3.;
+  vec3 c=mix(s,b1,clamp(f,0.,1.)); c=mix(c,b2,clamp(f-1.,0.,1.)); c=mix(c,b3,clamp(f-2.,0.,1.));
+  c+=(b2*.3+b3*.4+b4*.45)*uBloom*.5*vec3(1.,.92,.86);                 // halation
+  c*=uGain*(.955+.09*h11(uFrame*1.7));
+  vec2 px=uv*vec2(1920.,800.);
+  c*=.94+.06*sin(px.y*2.094);                                      // photographed-screen line texture
+  c*=.97+.03*sin(px.x*3.1);
+  float lum=dot(c,vec3(.3,.59,.11));
+  float g1=h21(floor(px)+uFrame*1.37), g2=h21(floor(px/2.3)+uFrame*.71+5.);
+  c+=((g1-.5)*.1+(g2-.5)*.07)*(.16+.95*sqrt(max(lum,0.)));          // grain
+  vec2 dc=floor(px/5.);
+  float dust=step(.9968,h21(dc+uSeed*3.))*smoothstep(2.6,.4,length(fract(px/5.)-.5)*5.*(.6+h21(dc+1.)));
+  c+=vec3(.25,.5,.9)*dust*uDust;
+  c*=1.-.38*pow(length((uv-.5)*vec2(1.,.6))*1.25,2.5);             // vignette
+  c=max(c,0.); vec3 hi=max(c-.6,0.); c=min(c,.6)+(1.-exp(-hi*2.2))*.42;
+  gl_FragColor=vec4(c,1.);
+}`;
+
+(function () {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+  if (!gl) { document.body.style.color = '#888'; document.body.textContent = 'WebGL is not available.'; return; }
+  const params = new URLSearchParams(location.search);
+  const fixedT = params.has('t') ? parseFloat(params.get('t')) : null;   // ?t=12.5 freezes that moment
+  const fill = params.get('fill') === '1';                               // ?fill=1 crops instead of letterboxing
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').map((l, i) => (i + 1) + ': ' + l).join('\n'));
+    return s;
+  }
+  function program(fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'a');
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+    return { p, u };
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const progs = {};
+  let failed = null;
+  for (const k in SCENES) {
+    try { progs[k] = program(HEAD + SCENES[k] + MAIN); }
+    catch (e) { console.error('scene ' + k + ': ' + e.message.split('\n').slice(0, 4).join(' | ')); failed = failed || k; progs[k] = null; }
+  }
+  const down = program(DOWN), comp = program(COMP);
+  window.__status = failed ? 'shader error in ' + failed : 'ok';
+
+  function target(w, h) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    return { t, f, w, h };
+  }
+  let chain = null, pic = null;
+  function layout() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = Math.max(2, Math.floor(canvas.clientWidth * dpr)), H = Math.max(2, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width === W && canvas.height === H && chain) return;
+    canvas.width = W; canvas.height = H;
+    const wide = W / H > 2.4;
+    let pw, ph;
+    if (wide !== fill) { ph = H; pw = H * 2.4; } else { pw = W; ph = W / 2.4; }
+    pic = { w: pw, h: ph, x: (W - pw) / 2, y: (H - ph) / 2 };
+    const sc = Math.min(1, 2400 / pw);
+    let w = Math.max(16, Math.round(pw * sc)), h = Math.max(8, Math.round(ph * sc));
+    if (chain) chain.forEach(c => { gl.deleteTexture(c.t); gl.deleteFramebuffer(c.f); });
+    chain = [];
+    for (let i = 0; i < 5; i++) { chain.push(target(w, h)); w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); }
+  }
+
+  /* ---- playlist -------------------------------------------------------
+     Shots are grouped (a hold plus its flash inserts), and every cycle the
+     groups are reshuffled, some are dropped, and each shot gets its own seed,
+     pan, zoom, mirror, hue shift and length. ?order=1 plays the fixed order;
+     ?seed=N makes a run repeatable. */
+  function rng(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const ordered = params.get('order') === '1';
+  const session = params.has('seed') ? parseInt(params.get('seed'), 10) : Math.floor(Math.random() * 1e9);
+  const CAN_FLIP = { flame: 1, scanblock: 1, bubbles: 1, symflare: 1, dotfield: 1, gridbands: 1, bluecells: 1, yblobs: 1, orbs: 1, comets: 1, dimbars: 1, blaze: 1 };
+  const groups = [];
+  SHOTS.forEach((sh, i) => {
+    if (sh.s === 'black') return;
+    const next = SHOTS[i + 1], last = groups[groups.length - 1];
+    if (last && last.pending) { last.push(sh); last.pending = false; }
+    else if (sh.d < 1 && next && next.s === sh.s) { const g = [sh]; g.pending = true; groups.push(g); }
+    else if (sh.d < 1 && last) last.push(sh);
+    else groups.push([sh]);
+  });
+  const blackShot = SHOTS[SHOTS.length - 1];
+  const seedBase = {}; Object.keys(SCENES).forEach((k, i) => seedBase[k] = 3.1 + i * 7.77);
+  const val = (v, t, dflt) => v === undefined ? dflt : (typeof v === 'function' ? v(t) : v);
+
+  const queue = []; let qEnd = 0, cycle = 0, lastScene = '';
+  function addCycle() {
+    const r = rng(session + cycle * 7919);
+    let order = groups.slice();
+    if (!ordered) {
+      for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+      order = order.filter(() => r() > 0.14);                       // each cycle leaves a few out
+      if (order.length > 1 && order[0][0].s === lastScene) order.push(order.shift());
+    }
+    order.forEach(g => {
+      const look = {};                                              // shots of one scene in a group share a look
+      g.forEach(sh => {
+        if (!look[sh.s]) look[sh.s] = ordered
+          ? { ent: 0, flip: [1, 1], pan: [0, 0], z0: 0, hue: 0 }
+          : { ent: 1 + r() * 60, flip: [CAN_FLIP[sh.s] && r() < .5 ? -1 : 1, 1], pan: [(r() - .5) * 150, (r() - .5) * 50], z0: r() * .12, hue: sh.noHue ? 0 : (r() - .5) * .45 };
+        const d = ordered || sh.d < 1.8 ? sh.d : Math.round(sh.d * (.78 + .5 * r()) * FPS) / FPS;
+        queue.push({ sh, d, start: qEnd, look: look[sh.s], scale: d / sh.d });
+        qEnd += d; lastScene = sh.s;
+      });
+    });
+    if (ordered || r() < .3) { queue.push({ sh: blackShot, d: blackShot.d, start: qEnd, look: { ent: 0, flip: [1, 1], pan: [0, 0], z0: 0, hue: 0 }, scale: 1 }); qEnd += blackShot.d; }
+    cycle++;
+  }
+
+  const start = performance.now();
+  function frame(now) {
+    layout();
+    const T = fixedT !== null ? fixedT : (now - start) / 1000;
+    const gframe = Math.floor(T * FPS);
+    const Tq = Math.floor(T * FPS + 1e-4) / FPS;
+    while (qEnd <= Tq + 1) addCycle();
+    while (queue.length > 1 && queue[0].start + queue[0].d <= Tq + 1e-6) queue.shift();
+    const it = queue[0], sh = it.sh, pr = progs[sh.s] || progs.black, L = it.look;
+    const t = Math.max(0, Tq - it.start) / it.scale;                // shot-local time, normalised to its authored length
+    const loop = 0;
+
+    // 1. scene
+    const S = chain[0];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, S.f); gl.viewport(0, 0, S.w, S.h);
+    gl.useProgram(pr.p);
+    gl.uniform2f(pr.u.uRes, S.w, S.h);
+    gl.uniform1f(pr.u.uT, t);
+    gl.uniform1f(pr.u.uSeed, seedBase[sh.s] + (sh.seedOff || 0) + L.ent);
+    gl.uniform1f(pr.u.uEnt, L.ent);
+    gl.uniform2f(pr.u.uFlip, L.flip[0], L.flip[1]);
+    gl.uniform2f(pr.u.uPan, L.pan[0], L.pan[1]);
+    gl.uniform1f(pr.u.uZ0, L.z0);
+    gl.uniform1f(pr.u.uHue, L.hue);
+    gl.uniform1f(pr.u.uVar, sh.v || 0);
+    gl.uniform1f(pr.u.uFrame, gframe % 4096);
+    gl.uniform1f(pr.u.uZoom, 0.006);
+    gl.uniform2f(pr.u.uDrift, 1.5, 0.6);
+    gl.uniform1f(pr.u.uGlitch, sh.glitch ? sh.glitch(t) : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 2. blur pyramid
+    gl.useProgram(down.p);
+    gl.activeTexture(gl.TEXTURE0);
+    for (let k = 1; k < chain.length; k++) {
+      const src = chain[k - 1], dst = chain[k];
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, dst.w, dst.h);
+      gl.bindTexture(gl.TEXTURE_2D, src.t);
+      gl.uniform1i(down.u.uTex, 0);
+      gl.uniform2f(down.u.uTexel, 1 / src.w, 1 / src.h);
+      gl.uniform2f(down.u.uSize, dst.w, dst.h);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    // 3. film composite
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(comp.p);
+    ['uS', 'uB1', 'uB2', 'uB3', 'uB4'].forEach((n, k) => {
+      gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, chain[k].t); gl.uniform1i(comp.u[n], k);
+    });
+    gl.uniform2f(comp.u.uPic, pic.w, pic.h);
+    gl.uniform2f(comp.u.uOff, pic.x, pic.y);
+    gl.uniform1f(comp.u.uFocus, val(sh.f, t, 0));
+    gl.uniform1f(comp.u.uBloom, val(sh.b, t, .8));
+    gl.uniform1f(comp.u.uDust, val(sh.dust, t, .12));
+    gl.uniform1f(comp.u.uGain, val(sh.gain, t, 1));
+    gl.uniform1f(comp.u.uFrame, gframe % 4096);
+    gl.uniform1f(comp.u.uSeed, seedBase[sh.s] + L.ent);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function fullscreen() { if (!document.fullscreenElement && canvas.requestFullscreen) canvas.requestFullscreen(); }
+  canvas.addEventListener('click', fullscreen);
+  window.addEventListener('keydown', e => { if (e.key === 'f' || e.key === 'F') fullscreen(); });
+})();
+</script>
+</body>
+</html>
