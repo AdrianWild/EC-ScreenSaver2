@@ -1,0 +1,22 @@
+Phosphor Saver for Linux (X11 + OpenGL)
+
+Try it
+  ./phosphor-saver                 run in a window
+  ./phosphor-saver -fullscreen     run full screen; any key quits
+
+Install as an XScreenSaver module
+  sudo install -m 755 phosphor-saver /usr/libexec/xscreensaver/
+      (on Debian/Ubuntu the folder may be /usr/lib/xscreensaver or
+       /usr/lib/x86_64-linux-gnu/xscreensaver)
+  sudo install -m 644 phosphor.xml /usr/share/xscreensaver/config/phosphor-saver.xml
+  Add this line to the "programs:" list in ~/.xscreensaver:
+      GL:   phosphor-saver -root   \n\
+  Then choose "Phosphor Saver" in xscreensaver-settings.
+
+Building from the source archive instead
+  sudo apt install build-essential libx11-dev libgl1-mesa-dev
+  cd linux && make && sudo make install
+
+Options: -ordered (fixed shot order), -fill (crop instead of letterbox), -seed N.
+XScreenSaver needs an X11 session. GNOME and KDE on Wayland do not run screen savers;
+use -fullscreen there.

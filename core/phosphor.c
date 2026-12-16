@@ -1,9 +1,9 @@
 /* Phosphor Saver - shared renderer (C99). A port of the render loop and playlist in
-   phosphor-saver.html; the shaders and shot table come from shaders.h, which
-   tools/export.js generates from that page. */
+   web/index.html; the shaders and shot table come from shaders.h, which
+   shaders/gen.js generates from that page. */
 #include "glapi.h"
 #include "phosphor.h"
-#include "shaders.h"
+#include "../shaders/shaders.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

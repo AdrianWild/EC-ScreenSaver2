@@ -1,0 +1,16 @@
+Phosphor Saver for Windows (10 / 11, 64-bit)
+
+Install
+  Right-click PhosphorSaver.scr and choose Install.
+  Or copy it to C:\Windows\System32 and pick "Phosphor Saver" in
+  Settings > Personalization > Lock screen > Screen saver.
+
+The file is not code-signed, so SmartScreen may show "Windows protected your PC".
+Choose More info > Run anyway.
+
+Try it without installing
+  PhosphorSaver.scr /w     run in a window (Esc closes it)
+  PhosphorSaver.scr /s     run full screen (move the mouse to quit)
+
+Needs a graphics driver with OpenGL 2.1 and framebuffer objects, which any
+PC from the last fifteen years has.

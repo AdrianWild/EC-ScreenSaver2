@@ -23,7 +23,7 @@ All 23 screen types, one frame from each shot:
 
 ## Try it in a browser
 
-Open [`phosphor-saver.html`](phosphor-saver.html) in any browser with WebGL. Click or press
+Open [`web/index.html`](web/index.html) in any browser with WebGL. Click or press
 `F` for full screen.
 
 | URL switch | Effect |
@@ -33,19 +33,28 @@ Open [`phosphor-saver.html`](phosphor-saver.html) in any browser with WebGL. Cli
 | `?fill=1` | Crop to fill the screen instead of letterboxing the 2.40:1 picture |
 | `?t=12.5` | Freeze at a given second |
 
-## Install
+## Download and install
 
-Ready-made builds are in [`desktop/dist`](desktop/dist).
+Get the latest builds from the [Releases page](https://github.com/adrianwild/EC-ScreenSaver2/releases/latest).
 
-| Platform | File | Install |
+| Platform | Download | Install |
 |---|---|---|
-| macOS 10.15+ (Intel and Apple silicon) | `PhosphorSaver.saver` / `PhosphorSaver-macOS.zip` | Double-click and choose Install, then select it in the Screen Saver settings |
-| Windows 10/11, 64-bit | `PhosphorSaver.scr` | Right-click and choose Install |
-| Linux, X11 | `phosphor-saver-linux-src.tar.gz` | `make && sudo make install` in `linux/` (XScreenSaver module) |
+| macOS 10.15 or later (Intel and Apple silicon) | [PhosphorSaver-macOS.zip](https://github.com/adrianwild/EC-ScreenSaver2/releases/latest/download/PhosphorSaver-macOS.zip) | Unzip, double-click `PhosphorSaver.saver`, choose Install, then select it in the Screen Saver settings |
+| Windows 10/11, 64-bit | [PhosphorSaver.scr](https://github.com/adrianwild/EC-ScreenSaver2/releases/latest/download/PhosphorSaver.scr) | Right-click `PhosphorSaver.scr`, choose **Install** |
+| Linux, X11 (source) | [phosphor-saver-linux-src.tar.gz](https://github.com/adrianwild/EC-ScreenSaver2/releases/latest/download/phosphor-saver-linux-src.tar.gz) | Unpack, then `make && sudo make install` in `linux/` (XScreenSaver module) |
 
-The macOS bundle is ad-hoc signed and the Windows file is unsigned, so each system may ask
-you to confirm before running it. See [`desktop/BUILDING.md`](desktop/BUILDING.md) for
-details, options and troubleshooting.
+Releases published by the build workflow also carry `phosphor-saver-linux-x86_64.tar.gz`, a
+ready-built Linux program.
+
+The macOS bundle is ad-hoc signed and the Windows file is unsigned, so each system asks you
+to confirm before running it:
+
+- **macOS** - if it refuses to open, right-click the `.saver` and choose Open, or run
+  `xattr -dr com.apple.quarantine PhosphorSaver.saver`.
+- **Windows** - on the SmartScreen prompt choose More info, then Run anyway.
+
+See [`docs/BUILDING.md`](docs/BUILDING.md) for options and troubleshooting, and
+[`CHANGELOG.md`](CHANGELOG.md) for what each release contains.
 
 ## How it works
 
@@ -61,39 +70,61 @@ scene shader (one per shot)  ->  4-level blur pyramid  ->  film composite
 - **Playlist** — every cycle reshuffles the shots, leaves a few out, and gives each one a
   new seed, pan, zoom, mirror, hue shift and length, so no two cycles are the same.
 
-The HTML page is the single source of truth. `desktop/tools/export.js` turns its shaders and
-shot list into `desktop/core/shaders.h`, and one C renderer (`desktop/core/phosphor.c`,
+The HTML page is the single source of truth. `shaders/gen.js` turns its shaders and
+shot list into `shaders/shaders.h`, and one C renderer (`core/phosphor.c`,
 OpenGL 2.1) is shared by the three platform front ends.
 
 ## Build from source
 
 ```sh
-./desktop/macos/build.sh      # needs the Xcode command line tools
-./desktop/windows/build.sh    # needs mingw-w64 (cross-compiles from macOS or Linux)
-make -C desktop/linux         # needs libx11-dev and libgl1-mesa-dev
+sh mac/build.sh      # needs the Xcode command line tools
+sh windows/build.sh    # needs mingw-w64 (cross-compiles from macOS or Linux)
+make -C linux          # needs libx11-dev and libgl1-mesa-dev
 ```
 
-Each script re-runs the exporter first when Node.js is available.
+Each script re-runs the exporter first when Node.js is available. Results land in
+`mac/build/`, `windows/build/` and `linux/phosphor-saver`, which are not committed.
+
+## Releases
+
+Binaries are published as GitHub Releases, not stored in the repository.
+[`.github/workflows/build.yml`](.github/workflows/build.yml) builds all three platforms
+on GitHub's runners. Pushing a tag publishes a release with the files attached:
+
+```sh
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+"Run workflow" on the Actions tab builds without publishing.
 
 ## Repository layout
 
 ```
-phosphor-saver.html     browser version and source of all shaders
-desktop/core/           shared C renderer and generated shaders.h
-desktop/macos/          ScreenSaverView module
-desktop/windows/        Win32 .scr
-desktop/linux/          X11 / XScreenSaver module
-desktop/tools/          exporter and macOS test tools
-desktop/dist/           ready-made builds
-docs/images/            README pictures
+web/index.html      browser version and source of all shaders
+shaders/            gen.js and the shaders.h it generates from the web page
+core/               C renderer shared by all three desktop builds
+mac/                ScreenSaverView module
+windows/            Win32 .scr, built with mingw-w64
+linux/              X11 / XScreenSaver module
+tools/              macOS test tools
+.github/workflows/  builds all three platforms and publishes releases
+CHANGELOG.md        release history
+docs/BUILDING.md    build options and troubleshooting
+docs/images/        README pictures
 ```
 
 ## Changing the title
 
 The last shot shows a title. Set `LOGO_TEXT` near the top of the `SCENES` block in
-`phosphor-saver.html` and rebuild. Letters currently drawn: C D E G I L N S T.
+`web/index.html` and rebuild. Letters currently drawn: C D E G I L N S T.
 
 ## Status
 
-The macOS build has been run on Apple silicon; the Windows build has been run under Wine
-only; the Linux source has not been compiled yet. No license has been chosen yet.
+| Build | State |
+|---|---|
+| macOS | Built as a universal bundle and run on Apple silicon (macOS 26). Not yet tried on macOS 12 Monterey itself. |
+| Windows | Cross-compiled with mingw-w64 and run in a window under Wine. Not yet tried on a Windows PC. |
+| Linux | Source only so far; not yet compiled on Linux. The build workflow is the first place it gets compiled. |
+
+No license has been chosen yet.

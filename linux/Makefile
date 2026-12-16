@@ -8,7 +8,7 @@ CFLAGS  ?= -O2
 HACKDIR ?= $(shell for d in /usr/libexec/xscreensaver /usr/lib/xscreensaver /usr/lib64/xscreensaver /usr/lib/x86_64-linux-gnu/xscreensaver; do [ -d $$d ] && echo $$d && break; done)
 CONFDIR ?= /usr/share/xscreensaver/config
 
-phosphor-saver: phosphor_x11.c ../core/phosphor.c ../core/phosphor.h ../core/glapi.h ../core/shaders.h
+phosphor-saver: phosphor_x11.c ../core/phosphor.c ../core/phosphor.h ../core/glapi.h ../shaders/shaders.h
 	$(CC) -std=gnu99 $(CFLAGS) -Wall phosphor_x11.c ../core/phosphor.c -o $@ -lGL -lX11 -lm
 
 install: phosphor-saver
