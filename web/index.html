@@ -36,6 +36,31 @@ float vn(vec2 p){
 }
 float fbm(vec2 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*vn(p); p=p*2.03+17.1; a*=.5; } return s; }
 float bx(float x,float a,float b,float s){ return smoothstep(a-s,a+s,x)*smoothstep(b+s,b-s,x); }
+// one depth of the star field: a star in some cells of a grid that slides sideways; nearer layers
+// have bigger cells, bigger and brighter stars, and slide faster, which gives the parallax
+float starLayer(vec2 P,float cell,float speed,float size,float sd){
+  // each row of a layer slides at its own speed, a little off the layer's, and the nearer the layer
+  // the wider that spread, so stars at one depth slowly overtake each other
+  float uy=(P.y+uT*speed*.1)/cell, row=floor(uy);
+  float sp=speed*(1.+cell*.0034*(h11(row*1.3+sd*7.)-.5)*2.);
+  vec2 u=vec2((P.x+uT*sp)/cell+h11(row+sd)*7.,uy), id=floor(u), f=fract(u);
+  float k=h21(id+sd);
+  if(k<.76) return 0.;
+  vec2 o=.2+.6*h22(id+sd*3.1);
+  float d=length((f-o)*cell);
+  float tw=.7+.3*sin(uT*(1.5+5.*h21(id+7.))+k*40.);
+  return smoothstep(size,size*.3,d)*(.35+.65*h21(id+sd+2.))*tw;
+}
+// ten depths of it, stepping evenly from far, small, dim, blue and slow to near, large, bright, white and fast
+// m scales every layer's speed
+vec3 starField(vec2 P,float m){
+  vec3 c=vec3(0.);
+  for(int i=0;i<10;i++){
+    float k=float(i)/9.;
+    c+=mix(vec3(.18,.38,.85),vec3(.8,.88,1.),k*k)*starLayer(P,26.*pow(6.2,k),m*3.5*pow(13.,k),1.6+2.8*k,1.+float(i)*1.7)*(.6+1.*k);
+  }
+  return c;
+}
 
 vec3 warm(float h){
   vec3 c=mix(vec3(0.),vec3(.26,.0,.0),smoothstep(0.,.14,h));
@@ -46,7 +71,7 @@ vec3 warm(float h){
   return c;
 }
 
-// seven-segment numerals (values are random, never copied from anywhere)
+// seven-segment numerals (values are random, never copied from anywhere, and keep changing)
 float sdSeg(vec2 p,vec2 a,vec2 b){ vec2 pa=p-a,ba=b-a; return length(pa-ba*clamp(dot(pa,ba)/dot(ba,ba),0.,1.)); }
 float bit(float m,float i){ return mod(floor(m/exp2(i)),2.); }
 float digit(vec2 p,float n){
@@ -68,7 +93,10 @@ float num(vec2 P,vec2 o,float h,float n,float sd){
   if(q.x<0.||idx>=n||q.y<-.2||q.y>1.2) return 0.;
   if(h11(idx*3.1+sd)>.86) return 0.;
   vec2 l=vec2((fract(q.x/.78)-.5)*1.56,(.5-q.y)*2.);
-  return digit(l,floor(h11(idx+sd*7.)*10.));
+  // the readout counts: the right-hand digits flick over several times a second, each one to the left more slowly
+  float per=3.+floor(h11(idx*1.9+sd*2.3)*5.)+4.*exp2(min(n-1.-idx,6.));
+  float tick=floor((uFrame+h11(sd)*97.)/per);
+  return digit(l,floor(h11(idx+sd*7.+tick*.173)*10.));
 }
 // same, rotated 90 degrees (reads bottom-to-top)
 float numV(vec2 P,vec2 o,float h,float n,float sd){ return num(vec2(o.y-P.y,P.x-o.x),vec2(0.),h,n,sd); }
@@ -149,7 +177,7 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* blue scan-line columns that break up into droplets */
+/* blue scan-line columns that break up into droplets, over a slow vertical star field */
 scancol: `
 vec3 scol(vec2 P,float cx,float w,float by,float sd){
   float per=15.; float li=floor(P.y/per), fy=fract(P.y/per);
@@ -170,13 +198,16 @@ vec3 scol(vec2 P,float cx,float w,float by,float sd){
 }
 vec3 scene(vec2 P){
   vec3 c=vec3(0.,.02,.085)*(.6+.4*sin(P.y*.9))*(.5+1.1*vn(P/vec2(300.,40.)+uSeed));
-  c+=scol(P,160.,190.,330.-130.*uT,1.)+scol(P,690.,220.,440.-50.*uT,2.)+scol(P,1130.,340.,450.-40.*uT,3.)+scol(P,1730.,240.,350.-45.*uT,4.);
+  vec3 fg=scol(P,160.,190.,330.-130.*uT,1.)+scol(P,690.,220.,440.-50.*uT,2.)+scol(P,1130.,340.,450.-40.*uT,3.)+scol(P,1730.,240.,350.-45.*uT,4.);
+  // a star field drifting slowly down the picture behind the columns (the field turned on its side, at reduced speed and brightness)
+  c+=starField(vec2(P.y,P.x),-1.1)*.95*(1.-clamp(dot(fg,vec3(1.))*2.,0.,1.));
+  c+=fg;
   c+=vec3(1.,.55,.2)*numV(P,vec2(68.,215.),30.,3.,2.)*.9;
   c+=vec3(1.,.5,.2)*numV(P,vec2(1858.,140.),9.,9.,5.)*.8;
   return c;
 }`,
 
-/* blocks of thick horizontal scan lines over a dot matrix */
+/* blocks of thick horizontal scan lines over a dot matrix with a slow plasma running through it, and a patch of boiling lava */
 scanblock: `
 vec3 sblock(vec2 P,vec4 r,float per,vec3 lc,vec3 gc,float sd){
   float li=floor(P.y/per), fy=fract(P.y/per);
@@ -187,10 +218,44 @@ vec3 sblock(vec2 P,vec4 r,float per,vec3 lc,vec3 gc,float sd){
   float mot=(.55+.45*vn(P/vec2(70.,30.)+sd)+.25*vn(P/6.+sd))*(.82+.36*h11(floor(uFrame/2.)+sd));
   return mix(gc,lc,line)*m*mot;
 }
+// boiling lava: a dark crust that churns and folds over glowing seams, with bubbles that swell up
+// through it, burst in a bright flash and leave a ring that fades
+vec3 lava(vec2 P){
+  float t=uT*.7;
+  vec2 q=P/vec2(52.,34.);
+  q+=1.1*vec2(fbm(q*.8+vec2(0.,t*.45)),fbm(q*.8+5.2-vec2(t*.38,0.)))-.55;
+  float h=fbm(q+vec2(t*.12,-t*.3));
+  float seam=pow(1.-abs(2.*h-1.),5.);
+  float heat=.25+.5*smoothstep(.35,.7,h)+.9*seam;
+  vec2 g=P/vec2(54.,46.), id=floor(g);
+  for(int j=0;j<4;j++){
+    vec2 cid=id+vec2(float(j/2),float(j-2*(j/2)))-.5; cid=floor(cid+.5);
+    float k=h21(cid+3.), ph=fract(t*(.35+.5*k)+h21(cid+9.)*7.);
+    float life=floor(t*(.35+.5*k)+h21(cid+9.)*7.);
+    vec2 bc=(cid+.25+.5*h22(cid+life*.37))*vec2(54.,46.);
+    float r=4.+20.*smoothstep(0.,.7,ph), d=length((P-bc)*vec2(1.,1.25));
+    float dome=smoothstep(r,r*.2,d)*smoothstep(0.,.15,ph)*step(ph,.72);
+    float pop=exp(-pow((ph-.74)/.04,2.))*smoothstep(r*1.3,0.,d);
+    float ring=smoothstep(4.,0.,abs(d-r*(1.+1.6*max(ph-.72,0.)/.28)))*step(.72,ph)*(1.-ph)/.28;
+    heat+=(.55*dome+1.6*pop+.7*ring)*step(.35,k);
+  }
+  heat*=.85+.15*sin(uT*5.+h*20.);
+  vec3 c=mix(vec3(.16,.0,.0),vec3(.75,.05,.0),smoothstep(.15,.6,heat));
+  c=mix(c,vec3(1.,.42,.03),smoothstep(.6,1.1,heat));
+  return mix(c,vec3(1.,.9,.5),smoothstep(1.2,2.,heat));
+}
 vec3 dotmx(vec2 P,vec4 r,vec3 dc,float sd){
   vec2 g=P/vec2(11.,10.); vec2 f=fract(g)-.5; vec2 id=floor(g);
-  float d=smoothstep(.42,.15,length(f))*smoothstep(.35,.6,vn(id/vec2(9.,5.)+sd));
-  return dc*d*bx(P.x,r.x,r.z,4.)*bx(P.y,r.y,r.w,6.);
+  // a slow plasma runs through the mesh: waves of light crossing and folding into each other, lighting
+  // the dots as they pass, swelling them a little and shifting them between blue and green
+  float t=uT*.55;
+  vec2 w=id+3.*vec2(sin(id.y*.21+t*.7+sd),cos(id.x*.17-t*.6+sd));
+  float pl=sin(w.x*.33+t)+sin(w.y*.47-t*.8)+sin((w.x+w.y)*.21+t*.6)+sin(length(w-vec2(30.+18.*sin(t*.4),40.+9.*cos(t*.5)))*.5-t*1.1);
+  pl=.5+.25*pl*.5+.25*sin(pl*2.4+t);
+  float lit=smoothstep(.25,.8,pl)*(.55+.45*smoothstep(.3,.6,vn(id/vec2(9.,5.)+sd+vec2(t*.15,-t*.1))));
+  float d=smoothstep(.3+.16*lit,.12,length(f))*(.1+1.15*lit);
+  vec3 col=mix(vec3(.08,.3,1.),vec3(.35,.8,1.),smoothstep(.35,.9,pl))*(.8+.4*dc.g);
+  return col*d*bx(P.x,r.x,r.z,4.)*bx(P.y,r.y,r.w,6.);
 }
 vec3 scene(vec2 P){
   vec3 c=sblock(P,vec4(0.,0.,285.,620.),22.,vec3(1.,.62,.05),vec3(.85,.14,0.),1.);
@@ -203,7 +268,7 @@ vec3 scene(vec2 P){
   c+=dotmx(P,vec4(285.,620.,800.,770.),vec3(.2,.75,.8),6.)*smoothstep(800.,640.,P.y);
   c+=dotmx(P,vec4(1175.,410.,1545.,770.),vec3(.2,.8,.72),7.)*smoothstep(780.,430.,P.y)
      *smoothstep(-80.,40.,(P.x-1175.)-(P.y-520.)*.9+200.);
-  c+=vec3(.5,.03,0.)*bx(P.x,0.,285.,6.)*smoothstep(615.,640.,P.y)*(.4+.8*vn(P/vec2(30.,6.)));
+  c+=lava(P)*bx(P.x,0.,285.,6.)*smoothstep(615.,640.,P.y)*(.6+.5*vn(P/vec2(30.,6.)));
   // row of loops along the top
   vec2 q=vec2(fract((P.x-360.)/52.)-.5,(P.y-26.)/52.);
   c+=vec3(.9,.25,.15)*smoothstep(.07,.02,abs(length(q)-.3))*bx(P.x,360.,800.,4.)*.8;
@@ -307,16 +372,19 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* fine vertical phosphor comb */
+/* fine vertical phosphor comb; the lines under the disc are beams of light climbing from the ground */
 comb: `
 vec3 scene(vec2 P){
-  float per=19.6; float x=P.x+1.5*sin(P.y/37.); float xi=floor(x/per);
+  float per=19.6;
+  float rays=bx(P.x,665.,1570.,30.);                                  // the lines under the disc are beams of light thrown up from the ground
+  float x=P.x+1.5*sin(P.y/37.)+rays*5.5*sin(uT*1.+P.y/110.+floor(P.x/per)*.9)*smoothstep(800.,430.,P.y);   // they sway, most at the top
+  float xi=floor(x/per);
   float lx=fract(x/per)-.5;
   float line=smoothstep(.3,.12,abs(lx))*(.7+.3*sin(P.y*1.05+xi*2.));
   float top=432.+10.*vn(vec2(P.x/30.,2.))+7.*h11(xi);
   float body=smoothstep(top-4.,top+10.,P.y);
   vec3 lc=vec3(0.); float solid=0., amp=1.;
-  if(P.x<1560.){ lc=vec3(1.,.55,.08); amp=.55*step(.4,fract(P.y/9.+h11(xi))); }
+  if(P.x<1560.){ lc=vec3(1.,.55,.08); amp=.7; }
   if(P.x<1400.){ lc=vec3(1.,.92,.75); amp=1.; }
   if(P.x<1240.){ lc=vec3(1.,.62,.08); }
   if(P.x<990.) { lc=vec3(0.); }
@@ -329,12 +397,19 @@ vec3 scene(vec2 P){
   float tex=.55+.6*vn(vec2(x/60.,P.y/160.)+uSeed)+.2*vn(vec2(xi,P.y/11.));
   float lim=330.+900.*smoothstep(.15,1.,uT)+800.*smoothstep(1.,1.6,uT);
   float ero=smoothstep(1.2,1.95,uT)*smoothstep(600.,1500.,P.x);
-  amp*=mix(1.,step(.42,vn(vec2(xi*.7,P.y/9.+floor(uFrame/2.)))),ero);
+  amp*=mix(1.,step(.42,vn(vec2(xi*.7,P.y/9.+floor(uFrame/2.)))),ero*(1.-.8*rays));   // the beams stay whole rather than breaking into dashes
   tex*=.85+.3*h11(xi+floor(uFrame/2.)*3.);
+  // light runs up each beam: pulses and finer streaks climbing at the beam's own speed, the beam
+  // breathing as a whole, brightest at the ground and thinning toward its tip
+  float ra=h11(xi*1.7+50.), rb=h11(xi*2.9+51.);
+  float pulse=.5+.5*sin(P.y*(.012+.012*ra)+uT*(2.2+2.8*rb)+ra*6.2832);
+  float streak=vn(vec2(xi*3.7,P.y/45.+uT*(2.2+2.8*ra)));
+  float beam=(.12+1.25*pulse*pulse*pulse+.7*streak*streak)*(.65+.35*sin(uT*(.55+.7*rb)+ra*9.))*(.7+.6*smoothstep(430.,800.,P.y));
+  tex*=mix(1.,beam,rays);
   vec3 c=lc*mix(line,1.,solid)*amp*body*tex*smoothstep(lim+25.,lim-25.,P.x+30.*vn(vec2(P.y/40.,uT*3.)));
   c+=vec3(.7,.33,.03)*smoothstep(80.,0.,P.y+40.*vn(vec2(P.x/50.,uT)))*smoothstep(1150.,1500.,P.x)*smoothstep(.7,1.8,uT);
   c*=1.-.8*smoothstep(110.,20.,length((P-vec2(960.,820.))*vec2(1.,1.2)));
-  c+=vec3(.5,.22,.02)*exp(-max(top-P.y,0.)/38.)*(1.-body)*bx(P.x,660.,1300.,60.)*.6;
+  c+=vec3(.5,.22,.02)*exp(-max(top-P.y,0.)/(38.+30.*vn(vec2(P.x/28.,uT*.95))))*(1.-body)*bx(P.x,660.,1300.,60.)*.6*(.5+1.1*vn(vec2(P.x/22.,P.y/45.+uT*1.5)));   // the glow off the tips flickers upward
   float tick=smoothstep(.3,.08,abs(lx)+max(P.y-8.,0.)/90.)*smoothstep(34.,26.,P.y)
             *(.35+.65*smoothstep(.3,.55,vn(vec2(x/70.,1.+uSeed))));
   c+=vec3(.25,.8,.9)*tick*bx(P.x,10.,1700.,10.);
@@ -343,7 +418,7 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* stacked cream-to-orange cells with a cyan fringe, on dusty navy */
+/* stacked cream-to-orange cells with a cyan fringe, on navy with a drifting star field in ten depths */
 cells: `
 vec3 cellcol(vec2 P,float x0,float x1,float sd,vec3 tint){
   float per=70.; float yy=P.y+6.*sin(P.x/90.+sd)+sd*13.; float fy=fract(yy/per);
@@ -363,15 +438,26 @@ vec3 cellcol(vec2 P,float x0,float x1,float sd,vec3 tint){
 }
 vec3 scene(vec2 P){
   vec3 c=vec3(.004,.012,.06)*(.5+1.1*fbm(P/300.+uSeed))*smoothstep(250.,620.,abs(P.x-430.)+300.);
+  vec3 st=starField(P,1.);
   vec3 tl=mix(vec3(1.,.95,.5),vec3(.6,1.,.45),smoothstep(.3,1.2,uT)); tl=mix(tl,vec3(1.,.22,.08),smoothstep(1.55,2.,uT));
-  c+=(cellcol(P,60.,300.,1.,tl)+cellcol(P,585.,810.,2.,vec3(1.))+cellcol(P,1625.,1885.,3.,vec3(1.)))*min(.6+.3*uT,1.05);
+  vec3 bars=cellcol(P,60.,300.,1.,tl)+cellcol(P,585.,810.,2.,vec3(1.))+cellcol(P,1625.,1885.,3.,vec3(1.));
+  c+=st*(1.-clamp(max(bars.r,max(bars.g,bars.b))*4.,0.,1.));          // the stars pass behind the bars
+  c+=bars*min(.6+.3*uT,1.05);
   c+=vec3(1.,.8,.3)*(num(P,vec2(830.,-22.),44.,7.,4.)+num(P,vec2(1450.,-22.),44.,4.,6.))*.8;
   return c;
 }`,
 
-/* a wide colour column cut by dark slits */
+/* wide colour columns cut by dark slits, each row slowly spreading sideways at its own rate */
 slitcol: `
+// how far one edge of one row has spread sideways: every row creeps out at its own rate and to its
+// own distance, with a slow sway on top, so the columns widen raggedly rather than as one block
+float grow(float row,float sd,float k){
+  return (40.+130.*h11(row*1.7+sd*5.+k*9.))*(1.-exp(-uT*(.045+.09*h11(row*2.3+sd+k*4.))))
+        +11.*sin(uT*(.3+.4*h11(row+k+sd))+h11(row*3.+k)*6.2832)*smoothstep(0.,3.,uT);
+}
 vec3 slit(vec2 P,float x0,float x1,float sd,float kind){
+  float row=floor((P.y+20.+sd*30.)/92.);
+  x0-=grow(row,sd,0.); x1+=grow(row,sd,1.);
   float u=(P.x-x0)/(x1-x0);
   float uu=u+.09*sin(P.y/150.+uT*1.6+sd)+(P.y-400.)/800.*.12*uT;
   float m=smoothstep(0.,.06,u)*smoothstep(1.005,.99,u);
@@ -394,8 +480,10 @@ vec3 scene(vec2 P){
   vec3 c=vec3(.003,.008,.04)*(.5+1.1*fbm(P/260.+uSeed));
   c+=slit(P,760.,1172.,1.,0.)+slit(P,1665.,1960.,2.,1.);
   float fy=fract((P.y+50.)/92.)-.5; float bands=smoothstep(.1,.16,abs(fy));
-  c+=vec3(.02,.05,.22)*smoothstep(230.,120.,P.x)*bands;
-  c+=vec3(.85,.04,.02)*exp(-length((P-vec2(140.,385.))/vec2(70.,60.)))*bands*smoothstep(240.,150.,P.x);
+  float gl=grow(floor((P.y+50.)/92.),7.,0.);                           // the violet-red column at the left spreads the same way
+  c+=vec3(.02,.05,.22)*smoothstep(230.+gl,120.+gl,P.x)*bands;
+  c+=vec3(.85,.04,.02)*exp(-length((P-vec2(140.,385.))/vec2(70.+gl*.8,60.+gl*.25)))*bands*smoothstep(240.+gl,150.+gl,P.x);
+  c+=starField(P,1.)*(1.-clamp(dot(c,vec3(1.))*2.5-.12,0.,1.));           // the stars drift past behind the columns
   vec3 y=vec3(1.,.8,.2);
   c+=y*(num(P,vec2(505.,764.),64.,3.,1.)+num(P,vec2(1150.,764.),64.,2.,2.)+num(P,vec2(1385.,770.),60.,2.,3.)+num(P,vec2(1565.,770.),60.,2.,4.))*.85;
   return c;
@@ -424,7 +512,7 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* a small glitching scan block throwing a fan of blue dust */
+/* a small glitching scan block throwing a fan of blue dust, over a drifting star field in ten depths */
 glitchbar: `
 vec3 scene(vec2 P){
   vec3 c=vec3(0.,.008,.03);
@@ -441,23 +529,32 @@ vec3 scene(vec2 P){
   float sp=smoothstep(.7,.95,vn(P/3.+uSeed))*.7+.12;
   c+=vec3(.05,.2,.7)*fan*sp*(.3+smoothstep(500.,900.,d.x))*(.55+.6*h11(t));
   c+=vec3(.03,.12,.6)*smoothstep(1600.,1920.,P.x)*(.4+.6*vn(vec2(atan(d.y,d.x)*90.,1.)));
-  c+=vec3(.2,.5,.9)*smoothstep(.985,1.,vn(P/4.+7.))*.5;
+  c+=starField(P,1.)*(1.-clamp(env*2.,0.,1.));                           // the stars drift past behind the block
   c+=vec3(1.,.6,.2)*numV(P,vec2(405.,540.),14.,9.,3.)*.8;
   return c;
 }`,
 
-/* segmented vertical bars crossed by bands of light */
+/* segmented vertical bars crossed by bands of light, with gold columns passing through at their own speeds */
 gridbands: `
 vec3 scene(vec2 P){
   float per=27.3; float bi=floor(P.x/per), fx=fract(P.x/per);
   float bar=smoothstep(0.,.1,fx)*smoothstep(.86,.76,fx);
   float bs=bi+floor(uT*7.);
   float gid=floor(bs/6.+.5*h11(floor(bs/6.)));
-  float hue=h11(gid+uSeed);
+  float hue=h11(gid+uSeed)*.85;
   float b1=bx(P.y,-20.,128.+8.*h11(gid),4.), b2=bx(P.y,242.+10.*h11(gid+1.),518.-12.*h11(gid+2.),4.), b3=bx(P.y,618.+8.*h11(gid+3.),830.,4.);
   float c1=exp(-abs(P.y-20.)/25.), c2=exp(-abs(P.y-382.)/28.), c3=exp(-abs(P.y-745.)/25.);
   vec3 cool=mix(vec3(.25,.55,.85),vec3(.75,.88,1.),hue), hot=vec3(1.,.6,.1);
-  if(hue>.85) cool=vec3(.9,.55,.15);
+  // the gold columns travel on their own, each at its own speed: some quick, some slow, one or two
+  // against the flow, and every one easing faster and slower as it goes
+  float gold=0.;
+  for(int j=0;j<5;j++){
+    float fj=float(j), a=h11(fj*3.1+uSeed*17.), b=h11(fj*5.7+uSeed*29.+1.);
+    float sp=(2.5+10.*a)*(b<.25?-1.:1.);
+    float pos=floor(mod(b*90.+uT*sp+2.2*sin(uT*(.5+.7*a)+fj*2.)+1.2*sin(uT*(1.7+b)+fj),84.))-6.;
+    gold=max(gold,step(pos,bi)*step(bi,pos+2.+floor(4.*h11(fj+uSeed*7.+2.))));
+  }
+  cool=mix(cool,vec3(.9,.55,.15),gold);
   float st=.35+.6*vn(vec2(gid*3.,P.y/5.+floor(uT*12.)))+.4*vn(vec2(P.x/40.,P.y/3.))+.5*h11(bi*1.3+floor(uT*8.));
   vec3 c=(mix(cool,hot,c2)*b2*(.5+1.3*c2)+mix(cool,hot,c1)*b1*(.4+c1)+mix(cool,hot,c3)*b3*(.4+c3))*bar*st*.7*(.6+.6*abs(sin(uT*2.6+.6)))*(.88+.24*h11(uFrame));
   c+=vec3(1.,.8,.5)*exp(-abs(P.y-382.)/9.)*.55*st;
@@ -465,11 +562,19 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* rows of blue cells top and bottom of a black field */
+/* two rows of blue cells, top and bottom of a black field, turning like the rims of meshed gears seen edge-on */
 bluecells: `
 vec3 scene(vec2 P){
-  float per=107.; float cx=(P.x-80.)/per; float ci=floor(cx), fx=fract(cx);
-  float bar=smoothstep(0.,.04,fx)*smoothstep(.84,.8,fx)*bx(P.x,85.,1890.,5.);
+  // each row is the rim of a big gear seen edge-on: the cells are its teeth, wrapped round a drum,
+  // so they crowd together and darken toward the sides of the picture as they turn away, and the
+  // two gears turn in opposite directions as if meshed. The speed eases up and down a little.
+  float per=107.; float dir=P.y<400.?1.:-1.;
+  float sx=clamp((P.x-960.)/985.,-1.,1.), th=asin(sx), face=sqrt(1.-sx*sx);
+  float turn=uT*.5+.35*sin(uT*.43)+.12*sin(uT*1.3);
+  float cx=th*985./per+9.+dir*turn; float ci=floor(cx), fx=fract(cx);
+  float aa=.04/max(face,.15);                                            // keep the tooth edges soft where they are squeezed
+  float bar=smoothstep(0.,aa,fx)*smoothstep(.84,.84-aa,fx)*bx(P.x,10.,1910.,6.)
+           *(.18+.82*pow(face,.7))*(.8+.45*smoothstep(.0,.84,dir>0.?fx:.84-fx));   // rim shading, and each tooth lit on its leading side
   float top=bx(P.y,10.,182.,5.), bot=smoothstep(590.,625.,P.y+20.*h11(ci));
   vec3 blue=vec3(.05,.33,.8);
   float k=floor(uT*5.);
@@ -503,8 +608,14 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* an amber barcode strip */
+/* an amber barcode strip whose bars carry slow brown-to-cream gradients */
 barcode: `
+// brown through orange and yellow to cream
+vec3 ramp(float g){
+  vec3 c=mix(vec3(.3,.07,0.),vec3(.95,.38,.02),smoothstep(0.,.4,g));
+  c=mix(c,vec3(1.,.8,.2),smoothstep(.35,.75,g));
+  return mix(c,vec3(1.,.96,.78),smoothstep(.75,1.,g));
+}
 vec3 scene(vec2 P){
   float x=P.x;
   float a=h11(floor(x/62.)+uSeed), b=h11(floor(x/23.)+3.), cc=h11(floor(x/9.)+7.);
@@ -514,43 +625,61 @@ vec3 scene(vec2 P){
   float stripes=.4+.6*step(.42,vn(vec2(floor(x/62.)*3.,P.y/7.)));
   float br=.5+.8*h11(floor(x/23.)+11.+floor(uT*7.)*step(.55,h11(floor(x/23.)+2.)));
   float hot=br*stripes+.3*exp(-abs(P.y-500.)/40.)+.3*exp(-abs(P.y-240.)/30.);
-  vec3 amber=mix(vec3(1.,.55,.05),vec3(1.,.9,.6),smoothstep(.8,1.3,hot));
-  vec3 c=amber*on*strip*stripes*br;
-  c+=vec3(.5,.25,.02)*strip*.22*(1.-on)*step(.5,a);
+  // every bar carries its own gradient that slides slowly along it, some up and some down, with a
+  // broad slow swell of light moving across the whole strip
+  float bi=floor(x/23.), dir=h11(bi+40.)<.5?1.:-1.;
+  float g=.5+.5*sin(P.y/(70.+70.*h11(bi+41.))+h11(bi+42.)*6.2832+dir*uT*(.5+.9*h11(bi+43.)));
+  g=clamp(g*.75+.5*fbm(vec2(x/420.-uT*.12,P.y/260.+uT*.07)+uSeed)-.08+.12*smoothstep(.8,1.3,hot),0.,1.);
+  vec3 c=ramp(g)*(.4+.85*g)*on*strip*(.55+.45*stripes)*(.75+.25*br);
+  c+=ramp(g*.5)*strip*.3*(1.-on)*step(.5,a);
   float r1=bx(P.y,603.,630.,3.), r2=bx(P.y,690.,720.,3.);
   float d1=step(.45,h11(floor(x/14.)+20.))*step(.3,h11(floor(x/90.)+21.));
   float d2=step(.4,h11(floor(x/11.)+30.))*step(.2,h11(floor(x/120.)+31.));
-  c+=vec3(1.,.62,.1)*(r1*d1+r2*d2)*(.6+.4*vn(P/vec2(30.,3.)));
+  float g1=.5+.5*sin(x/150.-uT*.9), g2=.5+.5*sin(x/210.+uT*.6+2.);       // the dashes below: gradients running along each row, in opposite directions
+  c+=(ramp(g1)*(.35+.8*g1)*r1*d1+ramp(g2)*(.35+.8*g2)*r2*d2)*(.7+.3*vn(P/vec2(30.,3.)));
   c=mix(c,c.gbr*vec3(.6,1.,.8),smoothstep(60.,0.,P.x));
   c+=vec3(.2,.5,1.)*num(P,vec2(260.,505.),18.,90.,4.)*step(.62,h11(floor((P.x-260.)/42.)));
   return c;
 }`,
 
-/* blurry yellow-green blobs */
+/* blurry yellow-green blobs that breathe: each swells and shrinks, bobs and pulses at its own rate */
 yblobs: `
-float bl(vec2 P,vec2 c,vec2 r){ return smoothstep(1.,.15,length((P-c)/(r*1.5))); }
+float br(float i,float k){ return sin(uT*(1.1+.9*h11(i*3.7+k))+h11(i*1.3+k+5.)*6.2832); }
+float bl(vec2 P,vec2 c,vec2 r,float i){
+  c+=vec2(9.*br(i,20.),7.*br(i,40.));
+  r*=1.+.14*br(i,0.)+.05*br(i,60.)*vec2(1.,-1.);
+  return smoothstep(1.,.15,length((P-c)/(r*1.5)))*(1.+.16*br(i,80.));
+}
 vec3 scene(vec2 P){
-  vec2 q=P+26.*vec2(fbm(P/90.+uSeed),fbm(P/90.+4.))-13.;
-  float h=bl(q,vec2(200.,255.),vec2(125.,120.))+.55*bl(q,vec2(205.,105.),vec2(115.,95.))
-         +bl(q,vec2(695.,275.),vec2(125.,105.))+.65*bl(q,vec2(690.,110.),vec2(125.,95.))
-         +1.1*smoothstep(.15,1.1,uT)*bl(q,vec2(1170.,40.),vec2(195.,175.))+1.25*bl(q,vec2(1650.,265.),vec2(145.,135.))
-         +.4*bl(q,vec2(1650.,95.),vec2(90.,70.))
-         +.5*bl(q,vec2(195.,825.),vec2(115.,90.))+.5*bl(q,vec2(650.,830.),vec2(110.,90.))
-         +.55*bl(q,vec2(1160.,835.),vec2(120.,90.))+.8*bl(q,vec2(1640.,830.),vec2(125.,90.));
+  vec2 q=P+26.*vec2(fbm(P/90.+uSeed+vec2(0.,uT*.11)),fbm(P/90.+4.+vec2(uT*.09,0.)))-13.;
+  float h=bl(q,vec2(200.,255.),vec2(125.,120.),1.)+.55*bl(q,vec2(205.,105.),vec2(115.,95.),2.)
+         +bl(q,vec2(695.,275.),vec2(125.,105.),3.)+.65*bl(q,vec2(690.,110.),vec2(125.,95.),4.)
+         +1.1*smoothstep(.15,1.1,uT)*bl(q,vec2(1170.,40.),vec2(195.,175.),5.)+1.25*bl(q,vec2(1650.,265.),vec2(145.,135.),6.)
+         +.4*bl(q,vec2(1650.,95.),vec2(90.,70.),7.)
+         +.5*bl(q,vec2(195.,825.),vec2(115.,90.),8.)+.5*bl(q,vec2(650.,830.),vec2(110.,90.),9.)
+         +.55*bl(q,vec2(1160.,835.),vec2(120.,90.),10.)+.8*bl(q,vec2(1640.,830.),vec2(125.,90.),11.);
   h*=1.-.28*smoothstep(.4,.8,fbm(P/42.+2.+uT*.2))*step(P.x,900.);
-  h*=.5+.42*uT;
+  h*=.5+.8*(1.-exp(-uT*.7));
   vec3 c=mix(vec3(.22,.3,.02),vec3(.95,.8,.2),smoothstep(.12,.7,h));
   c=mix(c,vec3(1.,.97,.8),smoothstep(.8,1.25,h));
   return c*smoothstep(0.,.25,h);
 }`,
 
-/* pale cyan orbs with green halos */
+/* pale cyan orbs with green halos, each wandering on its own path */
 orbs: `
 float bl(vec2 P,vec2 c,vec2 r){ return smoothstep(1.,.1,length((P-c)/(r*1.25))); }
+// where orb i has wandered to: a smooth path that never repeats and stays near the picture
+vec2 roam(float i,vec2 home,vec2 reach){
+  float a=h11(i*3.1), b=h11(i*5.3+1.), c=h11(i*7.7+2.), d=h11(i*9.9+3.);
+  return home+reach*vec2(.6*sin(uT*(.22+.2*a)+b*6.28)+.4*sin(uT*(.47+.25*c)+d*6.28),
+                         .6*cos(uT*(.19+.22*d)+a*6.28)+.4*sin(uT*(.53+.2*b)+c*6.28));
+}
 vec3 scene(vec2 P){
-  vec2 q=P+22.*vec2(fbm(P/110.+uSeed),fbm(P/110.+4.))-11.;
-  vec2 qa=q+vec2(-40.*uT,250.*uT), qb=q+vec2(85.*uT,70.*uT);
-  float h1=bl(qa,vec2(430.,520.),vec2(250.,230.))+bl(qa,vec2(470.,1180.),vec2(240.,220.)), h2=bl(qa,vec2(430.,120.),vec2(240.,210.)), h3=bl(qb,vec2(1390.,750.),vec2(280.,260.));
+  vec2 q=P+22.*vec2(fbm(P/110.+uSeed+vec2(0.,uT*.08)),fbm(P/110.+4.+vec2(uT*.07,0.)))-11.;
+  float br1=1.+.06*sin(uT*1.3), br2=1.+.06*sin(uT*1.1+2.), br3=1.+.06*sin(uT*.9+4.);
+  float h1=bl(q,roam(1.,vec2(430.,300.),vec2(380.,300.)),vec2(250.,230.)*br1)+bl(q,roam(2.,vec2(900.,620.),vec2(520.,280.)),vec2(240.,220.)*br2);
+  float h2=bl(q,roam(3.,vec2(760.,200.),vec2(560.,300.)),vec2(240.,210.)*br3);
+  float h3=bl(q,roam(4.,vec2(1390.,480.),vec2(430.,320.)),vec2(280.,260.)*br2);
   float tex=.75+.4*fbm(P/60.+3.);
   vec3 c=mix(vec3(.02,.3,.12),vec3(.3,.75,.5),smoothstep(.1,.5,h1))*smoothstep(0.,.25,h1);
   c=mix(c,vec3(.93,.97,.85),smoothstep(.5,.95,h1*tex));
@@ -579,7 +708,15 @@ vec3 comet(vec2 P,float y,float x1,float th,float sd){
 vec3 scene(vec2 P){
   vec3 c=comet(P,128.,1470.,75.,1.)+comet(P,372.,1350.,80.,2.);
   vec3 big=comet(P,665.,1330.,170.,3.);
-  big*=.8+.5*smoothstep(.55,.8,vn(P/vec2(9.,5.)+uSeed));
+  // an oil film lies on the big one: slow marbled pools that fold into each other, with a faint
+  // rainbow sheen where the film thins and a soft glint along the edges of the pools
+  vec2 q=P/vec2(95.,60.)+uSeed;
+  q+=1.3*vec2(fbm(q*.7+vec2(uT*.25,0.)),fbm(q*.7+3.7-vec2(0.,uT*.21)))-.65;
+  float oil=fbm(q+vec2(-uT*.15,uT*.1));
+  vec3 sheen=.5+.5*cos(6.2832*(oil*2.6+vec3(0.,.33,.67)));
+  float edge=pow(1.-abs(2.*fract(oil*3.)-1.),6.);
+  big*=.72+.55*smoothstep(.3,.7,oil);
+  big=mix(big,big*(.55+1.1*sheen),.4)+big*edge*.45;
   c+=big;
   c+=vec3(.02,.05,.3)*smoothstep(30.,0.,abs(P.x-165.))*.8;
   c+=vec3(.3,.7,.9)*smoothstep(.93,.99,vn(vec2(2.,P.y/7.)))*bx(P.x,1515.,1530.,3.);
@@ -629,7 +766,7 @@ vec3 scene(vec2 P){
   return c;
 }`,
 
-/* a small dim stack of yellow bars with a haze below */
+/* a small dim stack of yellow bars with a haze below and a fog that rolls in toward them */
 dimbars: `
 vec3 scene(vec2 P){
   float li=floor((P.y-55.)/28.), fy=fract((P.y-55.)/28.);
@@ -637,7 +774,16 @@ vec3 scene(vec2 P){
   float br=smoothstep(-2.,9.,li)*(.5+.5*h11(li));
   vec3 c=vec3(1.,.8,.1)*bar*br*(.8+.2*vn(P/vec2(12.,3.)));
   c+=vec3(.5,.42,.02)*exp(-length((P-vec2(960.,330.))/vec2(170.,260.))*1.6)*smoothstep(150.,330.,P.y)*.9;
-  c+=vec3(.3,.09,.01)*smoothstep(.35,.7,fbm(P/vec2(350.,260.)+uSeed))*smoothstep(1000.,1350.,P.x);
+  // the fog is drawn to the light: it billows and folds as it rolls in from the side, its front
+  // creeping up to the bars and falling back, and where it gets near them it catches their yellow
+  float t=uT*.3;
+  vec2 q=P/vec2(350.,260.)+uSeed; q.x+=t*.22;
+  q+=.9*vec2(fbm(q*1.3+vec2(t*.35,t*.1)),fbm(q*1.3+7.3-vec2(t*.1,t*.3)))-.45;
+  float fg=fbm(q)*.75+.25*fbm(q*3.1+vec2(t*.5,-t*.2));
+  float front=1010.-70.*sin(t*.9)-120.*(fbm(vec2(P.y/170.,t*.6)+uSeed)-.5)*2.;
+  float dens=smoothstep(.3,.68,fg)*smoothstep(front,front+330.,P.x);
+  c+=mix(vec3(.2,.055,.008),vec3(.38,.15,.022),smoothstep(.45,.8,fg))*dens;
+  c+=vec3(.55,.4,.04)*dens*exp(-max(P.x-1000.,0.)/190.)*exp(-pow((P.y-190.)/230.,2.))*.7;
   float gb=smoothstep(.5,.25,abs(fy-.5)*2.)*bx(P.x,1040.,1240.,20.)*bx(P.y,150.,260.,20.);
   c+=vec3(.2,.13,.01)*gb*.5;
   c*=min(.3+.55*uT,1.15)*(.94+.12*h11(uFrame));
@@ -671,7 +817,13 @@ vec3 scene(vec2 P){
   float line=exp(-ly*ly/1.6)*smoothstep(330.,-40.,lx);
   float tex=.72+.5*vn(vec2(p.x*7.,p.y*46.))-.25*step(.93,h21(floor(vec2(p.x*60.,p.y*80.))));
   vec3 tc=mix(vec3(1.,.55,.12),vec3(.95,.3,.02),clamp(p.y,0.,1.))*tex;
-  vec3 logo=tc*m*(.04+.96*st)*.95*cut;
+  /* a soft shadow travels along the lettering, and only the lettering: each letter fades down as it
+     arrives and comes back up after it has passed. It runs from the first letter to the last, turns
+     round there and runs back, about five seconds each way, without stopping. */
+  float tri=1.-abs(2.*fract(uFrame/256.)-1.);
+  float sx=mix(.6,LOGO_W-.6,tri*tri*(3.-2.*tri));
+  float dim=1.-.75*exp(-pow((p.x-sx)/1.4,2.));
+  vec3 logo=tc*m*(.04+.96*st)*.95*cut*dim;
   logo+=vec3(1.,.72,.3)*line*1.5+vec3(1.,.3,.03)*exp(-abs(ly)/9.)*smoothstep(420.,-40.,lx)*.35;
   logo+=vec3(1.,.28,.02)*exp(-max(d,0.)*6.)*.3;
   vec2 fq=Q-vec2(1085.,350.);
@@ -690,7 +842,7 @@ black: `vec3 scene(vec2 P){ return vec3(0.); }`
 const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const SHOTS = [
   { s: 'flame',     d: 2.00, f: .24, b: .9,  dust: .15 },
-  { s: 'scancol',   d: 2.41, f: .05, b: .7,  dust: .3, glitch: t => 260 * Math.max(0, 1 - t / 0.5) },
+  { s: 'scancol',   d: 2.41, f: .05, b: .7,  dust: .08, glitch: t => 260 * Math.max(0, 1 - t / 0.5) },
   { s: 'scanblock', d: 0.67, f: .06, b: .4,  gain: .09 },
   { s: 'scanblock', d: 1.83, f: .06, b: .7 },
   { s: 'dots',      d: 2.50, f: t => .34 * (1 - ss(.4, 2.1, t)) + .08, b: 1.0 },
@@ -699,10 +851,10 @@ const SHOTS = [
   { s: 'symflare',  d: 0.083, f: .3, b: 1.2 },
   { s: 'bubbles',   d: 0.25, f: .14, b: .8 },
   { s: 'comb',      d: 2.00, f: .07, b: .8 },
-  { s: 'cells',     d: 2.00, f: .12, b: .8,  dust: 1 },
-  { s: 'slitcol',   d: 2.00, f: .16, b: .8,  dust: 1 },
+  { s: 'cells',     d: 2.00, f: .12, b: .8,  dust: .12 },
+  { s: 'slitcol',   d: 2.00, f: .16, b: .8,  dust: .12 },
   { s: 'dotfield',  d: 2.09, f: t => .05 + .55 * (1 - ss(.04, .14, t)), b: .9 },
-  { s: 'glitchbar', d: 2.08, f: t => .04 + .5 * (1 - ss(.1, .5, t)), b: .9,  dust: .8 },
+  { s: 'glitchbar', d: 2.08, f: t => .04 + .5 * (1 - ss(.1, .5, t)), b: .9,  dust: .12 },
   { s: 'gridbands', d: 1.92, f: .10, b: .9,  dust: .3 },
   { s: 'gridbands', d: 0.16, f: .06, b: .9,  glitch: t => 260, seedOff: 5 },
   { s: 'bluecells', d: 2.00, f: .12, b: .9 },
@@ -719,6 +871,16 @@ const SHOTS = [
   { s: 'black',     d: 1.20, f: 0,   b: 0 }
 ];
 const FPS = 24;
+/* How much each shot differs from one showing to the next: its framing, zoom and drift,
+   pace, exposure, focus, glow and dust (0 = none of that; the shuffle and reseeding stay). */
+const VARIATION = 1.0;
+/* Each hold runs for its listed seconds times a number picked afresh every time,
+   somewhere between HOLD_MIN and HOLD_MAX, so a 2-second hold stays up for 6 to 30 seconds.
+   No hold runs longer than MAX_SECONDS. The short flash inserts keep their length. */
+const HOLD_MIN = 3.0, HOLD_MAX = 15.0, MAX_SECONDS = 30;
+/* Scenes whose shapes travel out of the picture, thin out or swell to fill it if left running:
+   over a long hold these cover at most this many times their listed span, moving more slowly instead. */
+const SPAN_CAP = { flame: 1.6, scancol: 4.5, comets: 5 };
 
 const VERT = 'attribute vec2 a; void main(){ gl_Position=vec4(a,0.,1.); }';
 const DOWN = `
@@ -835,7 +997,7 @@ void main(){
   /* ---- playlist -------------------------------------------------------
      Shots are grouped (a hold plus its flash inserts), and every cycle the
      groups are reshuffled, some are dropped, and each shot gets its own seed,
-     pan, zoom, mirror, hue shift and length. ?order=1 plays the fixed order;
+     pan, zoom, drift, pace, exposure, mirror, hue shift and length. ?order=1 plays the fixed order;
      ?seed=N makes a run repeatable. */
   function rng(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
   const ordered = params.get('order') === '1';
@@ -853,6 +1015,20 @@ void main(){
   const blackShot = SHOTS[SHOTS.length - 1];
   const seedBase = {}; Object.keys(SCENES).forEach((k, i) => seedBase[k] = 3.1 + i * 7.77);
   const val = (v, t, dflt) => v === undefined ? dflt : (typeof v === 'function' ? v(t) : v);
+  const PLAIN = { ent: 0, flip: [1, 1], pan: [0, 0], z0: 0, hue: 0, fixed: 1, pace: 1, gain: 1, focus: 0, bloom: 1, dust: 1 };
+  const forcedHold = params.has('hold') ? parseFloat(params.get('hold')) : 0;   // ?hold=2 fixes the stretch (testing)
+  function makeLook(sh, r) {
+    const V = VARIATION, sr = () => (r() * 2 - 1) * V;
+    const L = { ent: 1 + r() * 60, flip: [CAN_FLIP[sh.s] && r() < .5 ? -1 : 1, 1], pan: [(r() - .5) * 150, (r() - .5) * 50], z0: r() * .12, hue: sh.noHue ? 0 : (r() - .5) * .45 };
+    const zr = .07 * (1 + .6 * sr()), out = r() < .35 * V;          // how far the shot pushes in over its whole length; sometimes it pulls back instead
+    const da = r() * 6.2832, dm = 22 * (1 + .6 * sr());               // how far the picture drifts, in its own direction
+    const pace = Math.pow(1.3, sr()), gain = 1 + .12 * sr(), focus = .05 * sr(), bloom = 1 + .3 * sr(), dust = 1 + .6 * sr();
+    L.zoom = out ? -zr : zr;
+    if (out) L.z0 += zr;                                              // start far enough in that pulling back never shows past the frame
+    L.drift = V > 0 ? [Math.cos(da) * dm, Math.sin(da) * dm * .5] : [20.4, 8.2];
+    L.pace = sh.noHue ? 1 : pace; L.gain = gain; L.focus = sh.noHue ? 0 : focus; L.bloom = bloom; L.dust = dust;
+    return L;
+  }
 
   const queue = []; let qEnd = 0, cycle = 0, lastScene = '';
   function addCycle() {
@@ -866,15 +1042,17 @@ void main(){
     order.forEach(g => {
       const look = {};                                              // shots of one scene in a group share a look
       g.forEach(sh => {
-        if (!look[sh.s]) look[sh.s] = ordered
-          ? { ent: 0, flip: [1, 1], pan: [0, 0], z0: 0, hue: 0 }
-          : { ent: 1 + r() * 60, flip: [CAN_FLIP[sh.s] && r() < .5 ? -1 : 1, 1], pan: [(r() - .5) * 150, (r() - .5) * 50], z0: r() * .12, hue: sh.noHue ? 0 : (r() - .5) * .45 };
-        const d = ordered || sh.d < 1.8 ? sh.d : Math.round(sh.d * (.78 + .5 * r()) * FPS) / FPS;
+        if (!look[sh.s]) look[sh.s] = ordered ? PLAIN : makeLook(sh, r);
+        let d = sh.d;
+        if (sh.d >= 1.8) {
+          if (forcedHold) d = Math.round(Math.min(MAX_SECONDS, sh.d * forcedHold) * FPS) / FPS;
+          else if (!ordered) d = Math.round(Math.min(MAX_SECONDS, sh.d * (HOLD_MIN + (HOLD_MAX - HOLD_MIN) * (.5 + (r() - .5) * Math.min(1, Math.max(0, VARIATION))))) * FPS) / FPS;
+        }
         queue.push({ sh, d, start: qEnd, look: look[sh.s], scale: d / sh.d });
         qEnd += d; lastScene = sh.s;
       });
     });
-    if (ordered || r() < .3) { queue.push({ sh: blackShot, d: blackShot.d, start: qEnd, look: { ent: 0, flip: [1, 1], pan: [0, 0], z0: 0, hue: 0 }, scale: 1 }); qEnd += blackShot.d; }
+    if (ordered || r() < .3) { queue.push({ sh: blackShot, d: blackShot.d, start: qEnd, look: PLAIN, scale: 1 }); qEnd += blackShot.d; }
     cycle++;
   }
 
@@ -888,14 +1066,20 @@ void main(){
     while (queue.length > 1 && queue[0].start + queue[0].d <= Tq + 1e-6) queue.shift();
     const it = queue[0], sh = it.sh, pr = progs[sh.s] || progs.black, L = it.look;
     const t = Math.max(0, Tq - it.start) / it.scale;                // shot-local time, normalised to its authored length
-    const loop = 0;
+    // the focus, glow and glitch curves follow the stretched shot; the scene itself keeps moving at
+    // its own pace however long it is held (the title shot is the exception: it is timed to its length)
+    const slow = sh.noHue ? 1 / it.scale : (SPAN_CAP[sh.s] ? Math.min(1, SPAN_CAP[sh.s] * sh.d / it.d) : 1);
+    const ts = t * it.scale * slow * L.pace;
+    // the push in and the drift cover a set distance over the whole shot, however long it is held
+    const span = Math.max(6, it.d * slow * L.pace);
+    const zoom = L.fixed ? .006 : L.zoom / span, drift = L.fixed ? [1.5, .6] : [L.drift[0] / span, L.drift[1] / span];
 
     // 1. scene
     const S = chain[0];
     gl.bindFramebuffer(gl.FRAMEBUFFER, S.f); gl.viewport(0, 0, S.w, S.h);
     gl.useProgram(pr.p);
     gl.uniform2f(pr.u.uRes, S.w, S.h);
-    gl.uniform1f(pr.u.uT, t);
+    gl.uniform1f(pr.u.uT, ts);
     gl.uniform1f(pr.u.uSeed, seedBase[sh.s] + (sh.seedOff || 0) + L.ent);
     gl.uniform1f(pr.u.uEnt, L.ent);
     gl.uniform2f(pr.u.uFlip, L.flip[0], L.flip[1]);
@@ -904,8 +1088,8 @@ void main(){
     gl.uniform1f(pr.u.uHue, L.hue);
     gl.uniform1f(pr.u.uVar, sh.v || 0);
     gl.uniform1f(pr.u.uFrame, gframe % 4096);
-    gl.uniform1f(pr.u.uZoom, 0.006);
-    gl.uniform2f(pr.u.uDrift, 1.5, 0.6);
+    gl.uniform1f(pr.u.uZoom, zoom);
+    gl.uniform2f(pr.u.uDrift, drift[0], drift[1]);
     gl.uniform1f(pr.u.uGlitch, sh.glitch ? sh.glitch(t) : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -930,13 +1114,14 @@ void main(){
     });
     gl.uniform2f(comp.u.uPic, pic.w, pic.h);
     gl.uniform2f(comp.u.uOff, pic.x, pic.y);
-    gl.uniform1f(comp.u.uFocus, val(sh.f, t, 0));
-    gl.uniform1f(comp.u.uBloom, val(sh.b, t, .8));
-    gl.uniform1f(comp.u.uDust, val(sh.dust, t, .12));
-    gl.uniform1f(comp.u.uGain, val(sh.gain, t, 1));
+    gl.uniform1f(comp.u.uFocus, Math.max(0, val(sh.f, t, 0) + L.focus));
+    gl.uniform1f(comp.u.uBloom, val(sh.b, t, .8) * L.bloom);
+    gl.uniform1f(comp.u.uDust, val(sh.dust, t, .12) * L.dust);
+    gl.uniform1f(comp.u.uGain, val(sh.gain, t, 1) * L.gain);
     gl.uniform1f(comp.u.uFrame, gframe % 4096);
     gl.uniform1f(comp.u.uSeed, seedBase[sh.s] + L.ent);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (fixedT !== null) { document.title = 'ready'; return; }        // a frozen moment needs drawing only once
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);

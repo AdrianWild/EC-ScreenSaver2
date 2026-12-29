@@ -32,6 +32,7 @@ Open [`web/index.html`](web/index.html) in any browser with WebGL. Click or pres
 | `?seed=123` | Make a random run repeatable |
 | `?fill=1` | Crop to fill the screen instead of letterboxing the 2.40:1 picture |
 | `?t=12.5` | Freeze at a given second |
+| `?hold=2` | Hold every shot for a fixed multiple of its listed length |
 
 ## Download and install
 
@@ -68,7 +69,13 @@ scene shader (one per shot)  ->  4-level blur pyramid  ->  film composite
 - **Film composite** — chromatic aberration, gate weave, line texture, grain, dust,
   vignette and highlight roll-off.
 - **Playlist** — every cycle reshuffles the shots, leaves a few out, and gives each one a
-  new seed, pan, zoom, mirror, hue shift and length, so no two cycles are the same.
+  new seed, pan, zoom direction, drift, pace, exposure, focus, glow, mirror and hue shift, so no
+  two cycles are the same. Each hold lasts 6 to 30 seconds.
+
+Settings near the shot list in `web/index.html` control this: `VARIATION` (how much each
+shot differs from one showing to the next; 0 turns the per-shot differences off), `HOLD_MIN` /
+`HOLD_MAX` (the range each hold's listed length is multiplied by; 3.0 and 15.0, so a 2-second
+hold lasts 6 to 30 seconds) and `MAX_SECONDS` (the longest any hold may run; 30).
 
 The HTML page is the single source of truth. `shaders/gen.js` turns its shaders and
 shot list into `shaders/shaders.h`, and one C renderer (`core/phosphor.c`,

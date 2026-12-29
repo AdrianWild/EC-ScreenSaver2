@@ -39,7 +39,7 @@ int ph_gl_load(void) { return 1; }
 #define MAXGROUP 4
 
 typedef struct { GLuint tex, fbo; int w, h; } target;
-typedef struct { float ent, flipx, panx, pany, z0, hue; } look_t;
+typedef struct { float ent, flipx, panx, pany, z0, hue, zoom, driftx, drifty, pace, gain, focus, bloom, dust; int fixed; } look_t;
 typedef struct { int shot; double d, start, scale; look_t look; } item_t;
 typedef struct { int n, idx[MAXGROUP], pending; } group_t;
 
@@ -109,7 +109,7 @@ static void free_chain(ph_t *p) {
 /* ---- playlist ------------------------------------------------------------
    Shots are grouped (a hold plus its flash inserts). Every cycle the groups are
    reshuffled, a few are left out, and each shot gets its own seed, pan, zoom,
-   mirror, hue shift and length. */
+   drift, pace, exposure, mirror, hue shift and length. */
 static double rnd(uint32_t *a) {                       /* mulberry32, same stream as the page */
   uint32_t t;
   *a += 0x6D2B79F5u; t = *a;
@@ -117,7 +117,28 @@ static double rnd(uint32_t *a) {                       /* mulberry32, same strea
   t = (t + ((t ^ (t >> 7)) * (61u | t))) ^ t;
   return (double)(t ^ (t >> 14)) / 4294967296.0;
 }
-static const look_t PLAIN = { 0, 1, 0, 0, 0, 0 };
+static const look_t PLAIN = { 0, 1, 0, 0, 0, 0, .006f, 20.4f, 8.2f, 1, 1, 0, 1, 1, 1 };
+/* one shot's look; draws from the random stream in the same order as makeLook() in the page */
+static look_t make_look(const ph_shot *sh, uint32_t *r) {
+  const double V = PH_VARIATION; look_t L = PLAIN;
+  double zr, da, dm, pace, gain, focus, bloom, dust; int out;
+#define SR() ((rnd(r) * 2 - 1) * V)
+  L.ent = (float)(1 + rnd(r) * 60);
+  L.flipx = (PH_CAN_FLIP[sh->scene] && rnd(r) < .5) ? -1.f : 1.f;
+  L.panx = (float)((rnd(r) - .5) * 150); L.pany = (float)((rnd(r) - .5) * 50);
+  L.z0 = (float)(rnd(r) * .12);
+  L.hue = sh->noHue ? 0 : (float)((rnd(r) - .5) * .45);
+  L.fixed = 0;
+  zr = .07 * (1 + .6 * SR()); out = rnd(r) < .35 * V;               /* how far the shot pushes in over its whole length; sometimes it pulls back instead */
+  da = rnd(r) * 6.2832; dm = 22 * (1 + .6 * SR());                  /* how far the picture drifts, in its own direction */
+  pace = pow(1.3, SR()); gain = 1 + .12 * SR(); focus = .05 * SR(); bloom = 1 + .3 * SR(); dust = 1 + .6 * SR();
+#undef SR
+  L.zoom = (float)(out ? -zr : zr);
+  if (out) L.z0 += (float)zr;                                       /* start far enough in that pulling back never shows past the frame */
+  if (V > 0) { L.driftx = (float)(cos(da) * dm); L.drifty = (float)(sin(da) * dm * .5); }
+  L.pace = sh->noHue ? 1 : (float)pace; L.gain = (float)gain; L.focus = sh->noHue ? 0 : (float)focus; L.bloom = (float)bloom; L.dust = (float)dust;
+  return L;
+}
 
 static void build_groups(ph_t *p) {
   int i;
@@ -160,18 +181,14 @@ static void add_cycle(ph_t *p) {
       double d = sh->d;
       for (k = 0; k < ns; k++) if (seen[k] == sh->scene) break;
       if (k == ns) {
-        look_t L = PLAIN;
-        if (!p->ordered) {
-          double h;
-          L.ent = (float)(1 + rnd(&r) * 60);
-          L.flipx = (PH_CAN_FLIP[sh->scene] && rnd(&r) < .5) ? -1.f : 1.f;
-          L.panx = (float)((rnd(&r) - .5) * 150); L.pany = (float)((rnd(&r) - .5) * 50);
-          L.z0 = (float)(rnd(&r) * .12);
-          h = sh->noHue ? 0 : (rnd(&r) - .5) * .45; L.hue = (float)h;
-        }
-        seen[ns] = sh->scene; looks[ns] = L; ns++;
+        seen[ns] = sh->scene; looks[ns] = p->ordered ? PLAIN : make_look(sh, &r); ns++;
       }
-      if (!p->ordered && sh->d >= 1.8) d = floor(sh->d * (.78 + .5 * rnd(&r)) * PH_FPS + .5) / PH_FPS;
+      if (!p->ordered && sh->d >= 1.8) {                                      /* holds run PH_HOLD_MIN to PH_HOLD_MAX times their listed length; flash inserts keep theirs */
+        double k = PH_VARIATION < 0 ? 0 : (PH_VARIATION > 1 ? 1 : PH_VARIATION);
+        d = sh->d * (PH_HOLD_MIN + (PH_HOLD_MAX - PH_HOLD_MIN) * (.5 + (rnd(&r) - .5) * k));
+        if (d > PH_MAX_SECONDS) d = PH_MAX_SECONDS;
+        d = floor(d * PH_FPS + .5) / PH_FPS;
+      }
       push(p, g->idx[j], d, looks[k]);
       p->last_scene = sh->scene;
     }
@@ -225,7 +242,7 @@ void ph_resize(ph_t *p, int W, int H) {
 
 int ph_draw(ph_t *p, double T, int force) {
   static const char *const TEXN[NLEVELS] = { "uS", "uB1", "uB2", "uB3", "uB4" };
-  long gframe; double Tq, t, seed; const item_t *it; const ph_shot *sh; GLuint pr; GLint out_fbo = 0; int k, f;
+  long gframe; double Tq, t, ts, seed, fo, slow, span, zoom, dx, dy; const item_t *it; const ph_shot *sh; GLuint pr; GLint out_fbo = 0; int k, f;
   if (!p || !p->have_chain || !p->down || !p->comp) return 0;
   if (T < 0) T = 0;
   gframe = (long)floor(T * PH_FPS);
@@ -243,6 +260,16 @@ int ph_draw(ph_t *p, double T, int force) {
   it = &p->q[0]; sh = &PH_SHOTS[it->shot];
   t = Tq - it->start; if (t < 0) t = 0;
   t /= it->scale;                                        /* shot-local time, normalised to its authored length */
+  /* the focus, glow and glitch curves follow the stretched shot; the scene itself keeps moving at its
+     own pace however long it is held (the title shot is the exception: it is timed to its length) */
+  slow = 1;
+  if (sh->noHue) slow = 1 / it->scale;
+  else if (PH_SPAN_CAP[sh->scene] > 0 && PH_SPAN_CAP[sh->scene] * sh->d / it->d < 1) slow = PH_SPAN_CAP[sh->scene] * sh->d / it->d;   /* scenes whose shapes would travel out of the picture slow down instead */
+  ts = t * it->scale * slow * it->look.pace;
+  /* the push in and the drift cover a set distance over the whole shot, however long it is held */
+  span = it->d * slow * it->look.pace; if (span < 6) span = 6;
+  if (it->look.fixed) { zoom = .006; dx = 1.5; dy = .6; }
+  else { zoom = it->look.zoom / span; dx = it->look.driftx / span; dy = it->look.drifty / span; }
   pr = p->scene[sh->scene];
   f = (int)(gframe % 4096);
   seed = 3.1 + sh->scene * 7.77 + it->look.ent;
@@ -258,10 +285,10 @@ int ph_draw(ph_t *p, double T, int force) {
   if (pr) {
     glUseProgram(pr);
     u2(pr, "uRes", p->chain[0].w, p->chain[0].h);
-    u1(pr, "uT", t); u1(pr, "uSeed", seed + sh->seedOff); u1(pr, "uEnt", it->look.ent);
+    u1(pr, "uT", ts); u1(pr, "uSeed", seed + sh->seedOff); u1(pr, "uEnt", it->look.ent);
     u2(pr, "uFlip", it->look.flipx, 1); u2(pr, "uPan", it->look.panx, it->look.pany);
     u1(pr, "uZ0", it->look.z0); u1(pr, "uHue", it->look.hue); u1(pr, "uVar", sh->var);
-    u1(pr, "uFrame", f); u1(pr, "uZoom", 0.006); u2(pr, "uDrift", 1.5, 0.6);
+    u1(pr, "uFrame", f); u1(pr, "uZoom", zoom); u2(pr, "uDrift", dx, dy);
     u1(pr, "uGlitch", curve(&sh->c[4], t));
     glDrawArrays(GL_TRIANGLES, 0, 3);
   } else { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); }
@@ -287,8 +314,9 @@ int ph_draw(ph_t *p, double T, int force) {
     glUniform1i(glGetUniformLocation(p->comp, TEXN[k]), k);
   }
   u2(p->comp, "uPic", p->pw, p->ph_); u2(p->comp, "uOff", p->px, p->py);
-  u1(p->comp, "uFocus", curve(&sh->c[0], t)); u1(p->comp, "uBloom", curve(&sh->c[1], t));
-  u1(p->comp, "uDust", curve(&sh->c[2], t)); u1(p->comp, "uGain", curve(&sh->c[3], t));
+  fo = curve(&sh->c[0], t) + it->look.focus; if (fo < 0) fo = 0;
+  u1(p->comp, "uFocus", fo); u1(p->comp, "uBloom", curve(&sh->c[1], t) * it->look.bloom);
+  u1(p->comp, "uDust", curve(&sh->c[2], t) * it->look.dust); u1(p->comp, "uGain", curve(&sh->c[3], t) * it->look.gain);
   u1(p->comp, "uFrame", f); u1(p->comp, "uSeed", seed);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glActiveTexture(GL_TEXTURE0);
